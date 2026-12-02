@@ -310,6 +310,7 @@ const WD_FULL = ['周日','周一','周二','周三','周四','周五','周六']
 const cnDate = s => { const d = toDate(s); return (d.getMonth() + 1) + '月' + d.getDate() + '日'; };
 const uid = p => (p || 'x') + Math.random().toString(36).slice(2, 7) + Date.now().toString(36).slice(-3);
 const mondayOf = s => { const d = toDate(s); const w = d.getDay(); return addDay(s, w === 0 ? -6 : 1 - w); };
+const weekSpan = s => { const a = mondayOf(s); return { from: a, to: addDay(a, 6) }; };
 
 /* ---------- 拼音 ---------- */
 const pyCache = new Map();
@@ -759,7 +760,7 @@ function normalize(raw) {
   s.tasks = s.tasks.map(t => {
     if (t.type === 'period' || t.type === 'cycle') t.type = 'range';
     if (!t.from) t.from = t.to || TODAY();
-    if (!t.to) t.to = t.from;
+    if (t.type !== 'weekly' && !t.to) t.to = t.from;
     if (!t.type) t.type = (t.from === t.to) ? 'daily' : 'range';
     t.steps = (t.steps || []).map(st => (typeof st === 'string')
       ? { id: uid('st'), text: st, head: false, done: false, doneAt: null }
@@ -833,15 +834,36 @@ function addLedger(delta, reason, kind, ref) {
 }
 
 /* ---------- 进度 ---------- */
-function progress(t) {
+function weeklyLogs(t, dateStr) {
+  const w = weekSpan(dateStr || TODAY());
+  return (t.logs || []).filter(l => l.date >= w.from && l.date <= w.to);
+}
+function progress(t, dateStr) {
+  if (t.type === 'weekly') return { done: weeklyLogs(t, dateStr).length, total: t.target || 1 };
   if (t.mode === 'count') return { done: (t.logs || []).length, total: t.target || 1 };
   const steps = (t.steps || []).filter(s => !s.head);
   return { done: steps.filter(s => s.done).length, total: steps.length };
 }
-function isDone(t) { const p = progress(t); return p.total > 0 && p.done >= p.total; }
-function isExpired(t) { return t.to < TODAY() && !isDone(t); }
+function isDone(t, dateStr) { const p = progress(t, dateStr); return p.total > 0 && p.done >= p.total; }
+function isExpired(t) {
+  if (t.type === 'weekly') return !!(t.to && t.to < TODAY() && !isDone(t));
+  return t.to < TODAY() && !isDone(t);
+}
 
+function awardRef(t, dateStr) { return t.id + '@' + mondayOf(dateStr || TODAY()); }
 function checkAward(t) {
+  if (t.type === 'weekly') {
+    const ref = awardRef(t);
+    const has = S.ledger.some(e => e.kind === 'task' && e.ref === ref);
+    if (isDone(t) && !has) {
+      addLedger(t.points || 5, '完成《' + t.title + '》', 'task', ref);
+      toast('本周完成《' + t.title + '》 +' + (t.points || 5));
+    } else if (!isDone(t) && has) {
+      const i = S.ledger.findIndex(e => e.kind === 'task' && e.ref === ref);
+      if (i > -1) S.ledger.splice(i, 1);
+    }
+    return;
+  }
   if (isDone(t) && !t.awarded) {
     t.awarded = true;
     t.completedAt = new Date().toISOString();
@@ -860,6 +882,14 @@ function urgency(t) {
   if (p.total > 0 && p.done >= p.total) return { level: 'ok', text: '已完成' };
   const T = TODAY();
   if (t.type === 'daily') return { level: '', text: '今天完成' };
+  if (t.type === 'weekly') {
+    const w = weekSpan(T), left = dayDiff(w.to, T);
+    const need = Math.max(0, p.total - p.done);
+    if (left <= 0) return { level: 'danger', text: '今天是本周最后一天，还差 ' + need + ' 次' };
+    if (need === 0) return { level: 'ok', text: '本周已完成' };
+    if (left <= 2 || p.done * 2 < p.total) return { level: 'warn', text: '本周还差 ' + need + ' 次，还剩 ' + left + ' 天' };
+    return { level: '', text: '本周 ' + p.done + '/' + p.total + ' 次，周日截止' };
+  }
   const left = dayDiff(t.to, T);
   if (left < 0) return { level: 'danger', text: '已超过截止日' };
   const totalDays = dayDiff(t.to, t.from) + 1;
@@ -1025,6 +1055,7 @@ function viewToday() {
   const daily = S.tasks.filter(t => t.type === 'daily' && t.from === T && !isDone(t));
   const doneToday = S.tasks.filter(t => t.type === 'daily' && t.from === T && isDone(t));
   const period = S.tasks.filter(t => t.type === 'range' && t.from <= T && t.to >= T && !isDone(t));
+  const weekly = S.tasks.filter(t => t.type === 'weekly' && (!t.to || t.to >= T) && !isDone(t));
   const cks = checkinsOn(T);
   const bagDate = bagTargetDate(T);
   const bagDone = !!(bagDate && S.bagDone[T]);
@@ -1040,7 +1071,7 @@ function viewToday() {
     '<div class="ov-big">' + (mustItems === 0 ? '今天没有必做任务' : (left === 0 ? '今天全部完成啦' : '今天还有 ' + left + ' 项必做')) + '</div>' +
     '<div class="bar"><i style="width:' + pct + '%"></i></div>' +
     '<div class="ov-num">' + (mustItems ? '必做完成 ' + mustDone + ' / ' + mustItems + ' 项 · ' + pct + '%' : '家长可去「导入作业」') + '</div>' +
-    '</div><div class="ov-side"><b>' + period.length + '</b><span>项期限任务</span></div></div>';
+    '</div><div class="ov-side"><b>' + (period.length + weekly.length) + '</b><span>项期限 / 每周</span></div></div>';
 
   h += secTitle('今日必做 · 今天要完成', cks.length ? cks.length + ' 项打卡' : '');
   const todayList = daily.concat(doneToday).sort((a, b) => (isDone(a) - isDone(b)));
@@ -1051,11 +1082,16 @@ function viewToday() {
     h += emptyBox('今天还没有作业', '家长可以在「家长 → 导入作业」里粘贴老师的文字');
   }
 
-  h += secTitle('期限任务 · 期限内哪天完成都行', period.length ? period.length + ' 项进行中' : '');
-  if (!period.length) h += '<div class="card empty" style="padding:18px">没有进行中的期限任务</div>';
+  const pendingPeriods = period.concat(weekly);
+  h += secTitle('期限任务 · 每周任务', pendingPeriods.length ? pendingPeriods.length + ' 项进行中' : '');
+  if (!pendingPeriods.length) h += '<div class="card empty" style="padding:18px">没有进行中的期限任务</div>';
   else {
-    period.sort((a, b) => dayDiff(a.to, TODAY()) - dayDiff(b.to, TODAY()));
-    h += period.map(t => taskCard(t, { kind: 'period' })).join('');
+    pendingPeriods.sort((a, b) => {
+      if (a.type === 'weekly' && b.type !== 'weekly') return 1;
+      if (b.type === 'weekly' && a.type !== 'weekly') return -1;
+      return dayDiff(a.to || TODAY(), TODAY()) - dayDiff(b.to || TODAY(), TODAY());
+    });
+    h += pendingPeriods.map(t => taskCard(t, { kind: t.type === 'weekly' ? 'weekly' : 'period' })).join('');
   }
   return h;
 }
@@ -1095,12 +1131,13 @@ function taskCard(t, opt) {
       const todayLogged = (t.logs || []).some(l => l.date === TODAY());
       inner += '<div class="btn-row">' +
         '<button class="btn small primary" data-a="count" data-id="' + t.id + '"' + (done ? ' disabled' : '') + '>' +
-        (todayLogged ? '今天已记过' : '记一次') + '</button>' +
+        (todayLogged ? '今天已记过' : (t.type === 'weekly' ? '记录本周一次' : '记一次')) + '</button>' +
         (p.done > 0 ? '<button class="btn small ghost" data-a="count-undo" data-id="' + t.id + '">撤销</button>' : '') +
         '</div>';
     }
     inner += '</div>';
-    if ((t.logs || []).length) inner += '<div class="logs">' + t.logs.map(l => '<span class="log">' + cnDate(l.date) + (l.date === TODAY() ? ' · 今天' : '') + '</span>').join('') + '</div>';
+    const shownLogs = t.type === 'weekly' ? weeklyLogs(t) : (t.logs || []);
+    if (shownLogs.length) inner += '<div class="logs">' + shownLogs.map(l => '<span class="log">' + cnDate(l.date) + (l.date === TODAY() ? ' · 今天' : '') + '</span>').join('') + '</div>';
   } else {
     inner += '<div class="steps">' + stepRows(t, readonly || expired) + '</div>';
   }
@@ -1131,8 +1168,10 @@ function taskCard(t, opt) {
 
   const badges =
     (expired ? '<span class="tag danger">已逾期</span>' : '') +
-    (t.mode === 'count' ? '<span class="tag" style="background:#eef4ff;color:#4a72b8">次数任务</span>' : '') +
-    (kind === 'period' ? '<span class="tag" style="background:#eaf2fb;color:#3f7cb9">期限 · ' + cnDate(t.to) + '截止</span>' : '<span class="tag ok">今日</span>') +
+    (t.type === 'weekly' ? '<span class="tag" style="background:#eaf6ee;color:#2f835c">每周 ' + (t.target || 1) + ' 次</span>' :
+      (t.mode === 'count' ? '<span class="tag" style="background:#eef4ff;color:#4a72b8">次数任务</span>' : '')) +
+    (kind === 'weekly' ? '<span class="tag" style="background:#eaf2fb;color:#3f7cb9">周日截止</span>' :
+      kind === 'period' ? '<span class="tag" style="background:#eaf2fb;color:#3f7cb9">期限 · ' + cnDate(t.to) + '截止</span>' : '<span class="tag ok">今日</span>') +
     (t.type === 'range' && kind !== 'period' ? '<span class="tag small" style="background:#f0f2f5;color:#7b8490">截止 ' + cnDate(t.to) + '</span>' : '');
 
   return '<div class="' + cls + '" style="--sc:' + c[0] + '">' +
@@ -1213,7 +1252,7 @@ function subjectBookCard(sub, g, date) {
       '<div class="grp-h">' + zh(c.t.title) + '</div>' +
       '<div class="grp-note">' + (c.summary
         ? '累计 ' + logs.length + '/' + (c.t.target || 1) + ' 次'
-        : (c.n ? '第 ' + c.n + ' 次记录' : '还没有记录')) + '</div>' +
+        : (c.n ? (c.t.type === 'weekly' ? '本周第 ' + c.n + ' 次' : '第 ' + c.n + ' 次记录') : '还没有记录')) + '</div>' +
       '</div>';
   });
   g.cks.forEach(function (c) {
@@ -1260,9 +1299,16 @@ function viewTasks() {
     if (t.mode === 'count') {
       const logs = t.logs || [];
       if (logs.length) {
-        logs.forEach(function (l, idx) { ensure(l.date).counts.push({ t: t, n: idx + 1 }); });
-        if (!logs.some(l => l.date === t.to)) ensure(t.to).counts.push({ t: t, n: logs.length, summary: true });
-      } else {
+        logs.forEach(function (l, idx) {
+          let n = idx + 1;
+          if (t.type === 'weekly') {
+            const w = weekSpan(l.date);
+            n = logs.slice(0, idx + 1).filter(x => x.date >= w.from && x.date <= w.to).length;
+          }
+          ensure(l.date).counts.push({ t: t, n: n });
+        });
+        if (t.to && !logs.some(l => l.date === t.to)) ensure(t.to).counts.push({ t: t, n: logs.length, summary: true });
+      } else if (t.to) {
         ensure(t.to).counts.push({ t: t, n: 0 });
       }
     } else {
@@ -1542,15 +1588,17 @@ function viewParent() {
     ).join('') + '</div>' : ''));
 
   /* ④ 作业管理：只列未逾期 */
-  const manage = S.tasks.filter(t => t.to >= T)
+  const manage = S.tasks.filter(t => t.type === 'weekly' ? true : t.to >= T)
     .sort((a, b) => (a.to < b.to ? 1 : a.to > b.to ? -1 : (a.createdAt < b.createdAt ? 1 : -1))).slice(0, 30);
   h += pcard('④', '作业管理', manage.length + ' 项',
     '<div class="hint">只显示今天和以后的作业。逾期作业已锁定，不在这里提供修改。</div>' +
     '<div class="btn-row" style="margin-bottom:10px"><button class="btn small" data-a="task-new">＋ 手动新建作业</button></div>' +
     (manage.length ? '<div class="lst">' + manage.map(t =>
       '<div class="li"><span class="g">' + esc(t.title) + '<span class="s">' + esc(t.subject || '') + ' · ' +
-      (t.type === 'range' ? '期限 ' : '') + cnDate(t.from) + ' → ' + cnDate(t.to) +
-      ' · ' + (isDone(t) ? '已完成' : '未完成') + '</span></span>' +
+      (t.type === 'weekly'
+        ? '每周 ' + (t.target || 1) + ' 次 · 长期 · ' + (isDone(t) ? '本周已完成' : '本周未完成')
+        : (t.type === 'range' ? '期限 ' + cnDate(t.from) + ' → ' + cnDate(t.to) : cnDate(t.from)) + ' · ' + (isDone(t) ? '已完成' : '未完成')) +
+      '</span></span>' +
       '<button class="btn small" data-a="task-edit" data-id="' + t.id + '">编辑</button>' +
       '<button class="btn small danger" data-a="task-del" data-id="' + t.id + '">删除</button></div>'
     ).join('') + '</div>' : '<div class="muted" style="font-size:14px">还没有作业</div>'));
@@ -2095,18 +2143,26 @@ document.addEventListener('click', e => {
       const t = S.tasks.find(x => x.id === id);
       if (!t || isExpired(t)) break;
       t.logs = t.logs || [];
-      if (t.logs.length >= (t.target || 1)) break;
+      const p0 = progress(t);
+      if (p0.done >= p0.total) { toast(t.type === 'weekly' ? '本周已经完成啦' : '这项已经完成啦'); break; }
       if (t.logs.some(l => l.date === TODAY())) { toast('今天已经记过一次了，明天再来'); break; }
       t.logs.push({ date: TODAY(), at: new Date().toISOString() });
       checkAward(t);
       save(); render(true);
-      if (isDone(t)) toast('这项完成啦 +' + (t.points || 5));
+      if (isDone(t)) {
+        toast(t.type === 'weekly' ? '本周 ' + (t.target || 1) + ' 次完成啦 +' + (t.points || 5) : '这项完成啦 +' + (t.points || 5));
+      }
       break;
     }
     case 'count-undo': {
       const t = S.tasks.find(x => x.id === id);
       if (!t || isExpired(t) || !(t.logs || []).length) break;
-      t.logs.pop();
+      if (t.type === 'weekly') {
+        const logs = weeklyLogs(t);
+        if (!logs.length) break;
+        const last = logs[logs.length - 1];
+        t.logs = t.logs.filter(l => l !== last);
+      } else t.logs.pop();
       checkAward(t);
       save(); render(true); break;
     }
@@ -2125,6 +2181,10 @@ document.addEventListener('click', e => {
       if ((c.steps || []).length) {
         const box = S.checkinStepLogs[k] || (S.checkinStepLogs[k] = {});
         c.steps.forEach(x => { box[x.id] = true; });
+      } else {
+        S.checkinLogs[k] = { done: true, at: new Date().toISOString() };
+        addLedger(c.points || 2, '打卡《' + c.title + '》', 'checkin', k);
+        toast('打卡成功 +' + (c.points || 2));
       }
       ckSync(c, TODAY());
       save(); render(true); break;
@@ -2257,6 +2317,16 @@ document.addEventListener('click', e => {
         S.tasks = S.tasks.filter(x => x.id !== id);
         save(); render();
       }
+      break;
+    }
+    case 'et-cycle': {
+      const prev = taskDraft.cycle;
+      taskDraft.cycle = el.dataset.v;
+      if (el.dataset.v === 'weekly') {
+        if (prev !== 'weekly' && $('#etTo')) $('#etTo').value = '';
+        if (+(($('#etTarget') || {}).value || 1) <= 1 && $('#etTarget')) $('#etTarget').value = 3;
+      }
+      syncTaskCycleUI();
       break;
     }
     case 'et-tpl': {
@@ -2562,8 +2632,9 @@ function openTaskEdit(id) {
     if (!t) return;
     if (isExpired(t)) { toast('逾期作业已锁定，不能修改'); return; }
     taskDraft = JSON.parse(JSON.stringify(t));
+    taskDraft.cycle = t.type === 'weekly' ? 'weekly' : (t.type === 'range' ? 'range' : 'daily');
   } else {
-    taskDraft = { id: uid('t'), subject: '语文', title: '', from: T, to: T, points: 5, target: 1, mode: 'steps', steps: [], note: '', images: [] };
+    taskDraft = { id: uid('t'), subject: '语文', title: '', from: T, to: T, points: 5, target: 1, mode: 'steps', steps: [], note: '', images: [], cycle: 'daily', type: 'daily' };
   }
   const curTpl = taskDraft.templateId || '';
   let h = '';
@@ -2571,15 +2642,19 @@ function openTaskEdit(id) {
     '<button type="button" class="tplopt' + (curTpl ? '' : ' on') + '" data-a="et-tpl" data-id=""><b>不套用</b><small>自己写步骤</small></button>' +
     S.templates.map(t => '<button type="button" class="tplopt' + (curTpl === t.id ? ' on' : '') + '" data-a="et-tpl" data-id="' + t.id + '"><b>' + esc(t.name) + '</b><small>' + esc(t.subject) + ' · ' + (t.steps || []).filter(x => !String(x).startsWith('#')).length + ' 步</small></button>').join('') +
     '</div></div>';
+  h += '<div class="field"><label>任务类型</label><div class="daychips" id="etCycle" style="margin-bottom:8px">' +
+    [['daily','每日'],['range','期限'],['weekly','每周']].map(x =>
+      '<button type="button" class="chip' + (taskDraft.cycle === x[0] ? ' on' : '') + '" data-a="et-cycle" data-v="' + x[0] + '">' + x[1] + '</button>'
+    ).join('') + '</div><div class="muted" id="etCycleHint" style="font-size:12.5px"></div></div>';
   h += '<div class="rowline"><div class="field flex1"><label>科目</label><input id="etSubj" value="' + esc(taskDraft.subject) + '"></div>' +
     '<div class="field flex1"><label>标题</label><input id="etTitle" value="' + esc(taskDraft.title) + '" placeholder="如 预习第16课"></div></div>';
   h += '<div class="rowline">' +
-    '<div class="field flex1"><label>开始</label><input type="date" id="etFrom" value="' + taskDraft.from + '"></div>' +
-    '<div class="field flex1"><label>截止</label><input type="date" id="etTo" value="' + taskDraft.to + '"></div>' +
+    '<div class="field flex1" id="etFromWrap"><label id="etFromLbl">开始</label><input type="date" id="etFrom" value="' + taskDraft.from + '"></div>' +
+    '<div class="field flex1" id="etToWrap"><label id="etToLbl">截止</label><input type="date" id="etTo" value="' + (taskDraft.to || '') + '"></div>' +
     '<div class="field" style="width:84px"><label>积分</label><input type="number" id="etPoints" value="' + (taskDraft.points || 5) + '"></div>' +
-    '<div class="field" style="width:84px"><label>次数</label><input type="number" id="etTarget" min="1" value="' + (taskDraft.target || 1) + '"></div>' +
+    '<div class="field" style="width:84px" id="etTargetWrap"><label id="etTargetLbl">次数</label><input type="number" id="etTarget" min="1" value="' + (taskDraft.target || 1) + '"></div>' +
     '</div>';
-  h += '<div class="field"><label>步骤（每行一个，# 开头为分组标题）</label><textarea id="etSteps" rows="8">' +
+  h += '<div class="field" id="etStepsWrap"><label>步骤（每行一个，# 开头为分组标题）</label><textarea id="etSteps" rows="8">' +
     esc((taskDraft.steps || []).map(s => (s.head ? '#' : '') + s.text).join('\n')) + '</textarea></div>';
   h += '<div class="field"><label>备注</label><input id="etNote" value="' + esc(taskDraft.note || '') + '"></div>';
   h += '<div class="field"><label>老师发的图片</label><div class="thumbs" id="etImgs">' + etImgThumbs() + '</div>' +
@@ -2587,6 +2662,26 @@ function openTaskEdit(id) {
   h += '<div class="btn-row"><button class="btn primary" data-a="save-task">保存</button>' +
     '<button class="btn ghost" data-a="modal-close">取消</button></div>';
   openModal(id ? '编辑作业' : '新建作业', h);
+  syncTaskCycleUI();
+}
+
+function syncTaskCycleUI() {
+  const c = taskDraft.cycle || 'daily';
+  const hint = {
+    daily: '当天的作业，今天完成，逾期不能再勾。',
+    range: '在一段日期内完成，可设置总共做几次，哪天做都行。',
+    weekly: '不用设日期。每周固定完成几次，周一重新计数、周日截止；记录会按日期进作业本。'
+  }[c];
+  const fromWrap = $('#etFromWrap'), toWrap = $('#etToWrap'), targetWrap = $('#etTargetWrap'), stepsWrap = $('#etStepsWrap');
+  if (fromWrap) fromWrap.style.display = c === 'weekly' ? 'none' : '';
+  if (toWrap) toWrap.style.display = (c === 'daily' || c === 'weekly') ? 'none' : '';
+  if (targetWrap) targetWrap.style.display = c === 'daily' ? 'none' : '';
+  if (stepsWrap) stepsWrap.style.display = c === 'weekly' ? 'none' : '';
+  if ($('#etFromLbl')) $('#etFromLbl').textContent = '开始';
+  if ($('#etToLbl')) $('#etToLbl').textContent = '截止';
+  if ($('#etTargetLbl')) $('#etTargetLbl').textContent = c === 'weekly' ? '每周次数' : '次数';
+  if ($('#etCycleHint')) $('#etCycleHint').textContent = hint;
+  $$('#etCycle .chip').forEach(b => b.classList.toggle('on', b.dataset.v === c));
 }
 
 function saveTaskEdit() {
@@ -2604,14 +2699,19 @@ function saveTaskEdit() {
   }
   t.subject = ($('#etSubj') || {}).value || t.subject;
   t.title = title.trim();
+  const cycle = taskDraft.cycle || (t.type === 'weekly' ? 'weekly' : (t.type === 'range' ? 'range' : 'daily'));
   t.from = ($('#etFrom') || {}).value || t.from;
-  t.to = ($('#etTo') || {}).value || t.to;
-  if (t.to < t.from) t.to = t.from;
-  t.type = t.from === t.to ? 'daily' : 'range';
+  const toVal = ($('#etTo') || {}).value || '';
   t.points = +($('#etPoints') || {}).value || 5;
   const tg = Math.max(1, +($('#etTarget') || {}).value || 1);
-  t.target = tg;
-  t.mode = tg > 1 ? 'count' : 'steps';
+  if (cycle === 'daily') {
+    t.to = t.from; t.type = 'daily'; t.target = 1; t.mode = 'steps';
+  } else if (cycle === 'weekly') {
+    t.type = 'weekly'; t.from = t.from || TODAY(); t.to = ''; t.target = tg; t.mode = 'count';
+  } else {
+    t.type = 'range'; t.to = toVal || t.from; if (t.to < t.from) t.to = t.from;
+    t.target = tg; t.mode = tg > 1 ? 'count' : 'steps';
+  }
   t.logs = t.logs || [];
   t.note = ($('#etNote') || {}).value || '';
   t.images = taskDraft.images || [];
