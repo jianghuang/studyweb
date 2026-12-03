@@ -276,6 +276,8 @@ table.tt td.today{background:#fbfdf9}
 .tplopt small{display:block;margin-top:3px;font-size:11.5px;color:var(--ink3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tplopt.on{border-color:var(--brand);background:var(--brand-bg);box-shadow:0 0 0 2px rgba(0,0,0,.03) inset}
 
+.ptline{font-size:12.5px;color:var(--ink3);margin-top:4px}
+
 </style>
 </head>
 <body>
@@ -581,7 +583,7 @@ function adoptRemote(remote) {
   sync.dirty = false;
   sync.syncedAt = remote.savedAt || Date.now();
   syncWrite();
-  render(false);
+  render(true);
   toast('已从云端恢复数据');
 }
 
@@ -687,11 +689,11 @@ function defaultState() {
     pin: '2468',
     tasks: [],
     templates: [
-      { id: uid('tp'), name: '语文预习', subject: '语文', keyword: '预习', points: 6,
+      { id: uid('tp'), name: '语文预习', subject: '语文', keyword: '预习',
         steps: ['朗读课文 3 遍', '圈出不认识的字', '给生字组词', '说说课文讲了什么'] },
-      { id: uid('tp'), name: '数学口算', subject: '数学', keyword: '口算', points: 5,
+      { id: uid('tp'), name: '数学口算', subject: '数学', keyword: '口算',
         steps: ['计时完成口算', '自己检查一遍', '订正错题'] },
-      { id: uid('tp'), name: '英语跟读', subject: '英语', keyword: '跟读', points: 5,
+      { id: uid('tp'), name: '英语跟读', subject: '英语', keyword: '跟读',
         steps: ['听录音 2 遍', '跟读 3 遍', '录一段发给家长'] }
     ],
     checkins: [],
@@ -771,14 +773,14 @@ function normalize(raw) {
     t.logs = Array.isArray(t.logs) ? t.logs.filter((l, i, arr) => l && l.date && arr.findIndex(x => x && x.date === l.date) === i).map(l => ({ date: l.date, at: l.at || l.date })) : [];
     t.images = Array.isArray(t.images) ? t.images : [];
     t.photos = Array.isArray(t.photos) ? t.photos : [];
-    t.points = t.points || 5;
+    t.points = autoPointsOfTask(t);
     t.penalized = !!t.penalized;
     return t;
   });
   s.checkins = s.checkins.map(c => {
     c.days = (Array.isArray(c.days) && c.days.length) ? c.days : [0,1,2,3,4,5,6];
-    c.points = c.points || 2;
     c.steps = (Array.isArray(c.steps) ? c.steps : []).filter(x => x && x.text).map(x => ({ id: x.id || uid('cst'), text: String(x.text) }));
+    c.points = ckTotalPoints(c);
     return c;
   });
   s.checkinStepLogs = (raw && raw.checkinStepLogs) || {};
@@ -790,6 +792,18 @@ function normalize(raw) {
   });
   s.timetable = (raw && raw.timetable) ? buildTT(raw) : sampleTT();
   return s;
+}
+
+/* 过期任务的照片/附图清掉，避免长期占空间 */
+function cleanupExpiredMedia() {
+  let n = 0;
+  S.tasks.forEach(t => {
+    if (!isExpired(t)) return;
+    if ((t.images || []).length || (t.photos || []).length) n++;
+    t.images = []; t.photos = [];
+  });
+  if (n) { persistLocal(); markDirty(); }
+  return n;
 }
 
 async function boot() {
@@ -810,6 +824,8 @@ async function boot() {
   S = normalize(chosen && chosen.data);
   savedAt = (chosen && chosen.savedAt) || 0;
   syncRead();
+  cleanupExpiredMedia();
+  rebuildTaskPoints();
   render(false);
   await cloudBoot();
   window.addEventListener('pagehide', function () { if (ghReady() && sync.dirty) pushSync(false); });
@@ -850,30 +866,51 @@ function isExpired(t) {
   return t.to < TODAY() && !isDone(t);
 }
 
-function awardRef(t, dateStr) { return t.id + '@' + mondayOf(dateStr || TODAY()); }
-function checkAward(t) {
-  if (t.type === 'weekly') {
-    const ref = awardRef(t);
-    const has = S.ledger.some(e => e.kind === 'task' && e.ref === ref);
-    if (isDone(t) && !has) {
-      addLedger(t.points || 5, '完成《' + t.title + '》', 'task', ref);
-      toast('本周完成《' + t.title + '》 +' + (t.points || 5));
-    } else if (!isDone(t) && has) {
-      const i = S.ledger.findIndex(e => e.kind === 'task' && e.ref === ref);
-      if (i > -1) S.ledger.splice(i, 1);
+const round1 = x => Math.round(x * 10) / 10;
+/* 每完成“一项/一次”应得的分：总分 ÷ 项数（或次数） */
+function pointUnit(t) {
+  const total = Math.max(0, +t.points || 0);
+  if (t.type === 'weekly' || t.mode === 'count') return round1(total / Math.max(1, t.target || 1));
+  const n = Math.max(1, (t.steps || []).filter(s => !s.head).length);
+  return round1(total / n);
+}
+const ptPrefix = t => 'tp:' + t.id + ':';
+/* 按已完成的项目/次数同步积分记录：每项一条，撤销则撤回 */
+function recalcTaskPoints(t) {
+  if (!t) return;
+  const per = pointUnit(t);
+  const pre = ptPrefix(t);
+  const want = [];
+  if (t.type === 'weekly' || t.mode === 'count') {
+    (t.logs || []).forEach(l => want.push({ ref: pre + 'd' + l.date }));
+  } else {
+    (t.steps || []).forEach(st => { if (!st.head && st.done) want.push({ ref: pre + 's' + st.id }); });
+  }
+  const w = t.type === 'weekly' ? weekSpan(TODAY()) : null;
+  for (let i = S.ledger.length - 1; i >= 0; i--) {
+    const e = S.ledger[i];
+    if (e.kind !== 'task' || String(e.ref).indexOf(pre) !== 0) continue;
+    if (want.some(x => x.ref === e.ref)) continue;
+    if (w) {
+      const d = String(e.ref).slice(pre.length + 1);
+      if (d < w.from || d > w.to) continue;   // 过去几周挣到的分保留
     }
-    return;
+    S.ledger.splice(i, 1);
   }
-  if (isDone(t) && !t.awarded) {
-    t.awarded = true;
-    t.completedAt = new Date().toISOString();
-    addLedger(t.points || 5, '完成《' + t.title + '》', 'task', t.id);
-  }
-  if (!isDone(t) && t.awarded) {
-    t.awarded = false;
-    const i = S.ledger.findIndex(e => e.kind === 'task' && e.ref === t.id && e.delta > 0);
-    if (i > -1) S.ledger.splice(i, 1);
-  }
+  want.forEach(x => {
+    const e = S.ledger.find(y => y.kind === 'task' && y.ref === x.ref);
+    if (e) { e.delta = per; return; }
+    S.ledger.unshift({ id: uid('ld'), at: new Date().toISOString(), delta: per, reason: '完成《' + t.title + '》一项', kind: 'task', ref: x.ref });
+  });
+  t.awarded = isDone(t);
+  if (t.awarded) t.completedAt = t.completedAt || new Date().toISOString();
+  else t.completedAt = null;
+}
+function checkAward(t) { recalcTaskPoints(t); }
+/* 启动时把旧版“整单加分”的记录换算成分项记录 */
+function rebuildTaskPoints() {
+  S.ledger = S.ledger.filter(e => !(e.kind === 'task' && String(e.ref).indexOf('tp:') !== 0));
+  S.tasks.forEach(t => recalcTaskPoints(t));
 }
 
 /* ---------- 紧迫度 ---------- */
@@ -921,18 +958,33 @@ function ckDone(c, dateStr) {
   const r = S.checkinLogs[ckKey(c, dateStr)];
   return !!(r && r.done);
 }
+const CK_POINTS = 5;   // 每个打卡小点 5 分
+function ckTotalPoints(c) { return CK_POINTS * Math.max(1, (c.steps || []).length); }
 function ckSync(c, dateStr) {
   const k = ckKey(c, dateStr);
+  const steps = c.steps || [];
+  const pre = 'ck:' + k;
+  let added = 0;
+  if (steps.length) {
+    steps.forEach((st, i) => {
+      const ref = pre + ':' + st.id;
+      const on = ckStepDone(c, dateStr, st.id);
+      const has = S.ledger.some(x => x.kind === 'checkin' && x.ref === ref);
+      if (on && !has) { addLedger(CK_POINTS, '打卡《' + c.title + '》第 ' + (i + 1) + ' 项', 'checkin', ref); added++; }
+      if (!on && has) S.ledger = S.ledger.filter(x => !(x.kind === 'checkin' && x.ref === ref));
+    });
+  } else {
+    const on = !!(S.checkinLogs[k] && S.checkinLogs[k].done);
+    const has = S.ledger.some(x => x.kind === 'checkin' && x.ref === pre);
+    if (on && !has) { addLedger(CK_POINTS, '打卡《' + c.title + '》', 'checkin', pre); added++; }
+    if (!on && has) S.ledger = S.ledger.filter(x => !(x.kind === 'checkin' && x.ref === pre));
+  }
   const done = ckDone(c, dateStr);
-  const has = S.checkinLogs[k] && S.checkinLogs[k].done;
-  if (done && !has) {
-    S.checkinLogs[k] = { done: true, at: new Date().toISOString() };
-    addLedger(c.points || 2, '打卡《' + c.title + '》', 'checkin', k);
-    toast('打卡成功 +' + (c.points || 2));
-  } else if (!done && has) {
+  if (done) {
+    S.checkinLogs[k] = { done: true, at: (S.checkinLogs[k] || {}).at || new Date().toISOString() };
+    if (added) toast('打卡完成 +' + added * CK_POINTS);
+  } else {
     delete S.checkinLogs[k];
-    const i = S.ledger.findIndex(x => x.kind === 'checkin' && x.ref === k);
-    if (i > -1) S.ledger.splice(i, 1);
   }
 }
 function ckStreak(c) {
@@ -1179,6 +1231,7 @@ function taskCard(t, opt) {
       '<span class="title">' + zh(t.title) + '</span>' +
       '<span class="pts">+' + (t.points || 5) + '</span>' +
     '</div>' +
+    '<div class="ptline">每完成 1 ' + ((t.type === 'weekly' || t.mode === 'count') ? '次' : '项') + ' +' + pointUnit(t) + ' 分</div>' +
     '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">' + badges + '</div>' +
     inner + '</div>';
 }
@@ -1188,7 +1241,7 @@ function bagCard(T, target, finished) {
   const c = subjColor('习惯');
   return '<div class="card task' + (finished ? ' is-done' : '') + '" style="--sc:' + c[0] + '">' +
     '<div class="task-head">' + subjTag('习惯') +
-    '<span class="title">' + zh('按课表收拾书包') + '</span><span class="pts">+3</span></div>' +
+    '<span class="title">' + zh('按课表收拾书包') + '</span><span class="pts">+10</span></div>' +
     '<div class="task-note">' + zh('今晚收拾好' + WD_FULL[wdOf(target)] + '的书包（' + subs.length + ' 科）') + '</div>' +
     '<div class="task-foot"><span class="msg">' +
       (finished ? '已收拾完成' : (subs.length ? esc(subs.map(s => s.name).join('、')) : '课表还没填，先去「课表」添加')) +
@@ -1215,9 +1268,9 @@ function checkinCard(c) {
   }
   return '<div class="card task' + (done ? ' is-done' : '') + '" style="--sc:' + col[0] + '">' +
     '<div class="task-head">' + subjTag(c.subject || '打卡') +
-    '<span class="title">' + zh(c.title) + '</span><span class="pts">+' + (c.points || 2) + '</span></div>' +
+    '<span class="title">' + zh(c.title) + '</span><span class="pts">+' + ckTotalPoints(c) + '</span></div>' +
     inner +
-    '<div class="task-foot"><span class="msg ' + (done ? 'ok' : '') + '">' + (done ? '今天已打卡' : (steps.length ? '完成 ' + steps.filter(x => ckStepDone(c, T, x.id)).length + '/' + steps.length + ' 个小点' : '每天坚持一下')) +
+    '<div class="task-foot"><span class="msg ' + (done ? 'ok' : '') + '">' + (done ? '今天已打卡' : (steps.length ? '完成 ' + steps.filter(x => ckStepDone(c, T, x.id)).length + '/' + steps.length + ' 个小点 · 每个 +' + CK_POINTS : '每天坚持一下 · +' + CK_POINTS)) +
     (streak > 1 ? ' · 连续 ' + streak + ' 天' : '') + '</span>' +
     (done
       ? '<button class="btn small ghost" data-a="checkin" data-id="' + c.id + '">取消打卡</button>'
@@ -1459,14 +1512,16 @@ function viewBag() {
       '<span class="per">第' + s.period + '节</span></div>'
     ).join('');
     h += '<div class="task-foot"><span class="msg">' + (allChecked ? '都装好了，真棒' : '按课表一科一科放进去') + '</span>' +
-      (isTonight
-        ? '<button class="btn small primary" data-a="bag-finish" data-day="' + T + '">收拾完成</button>'
-        : '<span class="muted" style="font-size:12.5px">只有今晚的书包能打卡</span>') +
+      (S.bagDone[T]
+        ? '<span class="msg ok">今晚已收拾完成 ✓</span>'
+        : isTonight
+          ? '<button class="btn small primary" data-a="bag-finish" data-day="' + T + '">收拾完成 +10</button>'
+          : '<span class="muted" style="font-size:12.5px">只有今晚的书包能打卡</span>') +
       '</div>';
   }
   h += '</div>';
 
-  if (S.bagDone[T]) h += '<div class="card" style="text-align:center;color:var(--brand-dark)">今晚的书包已经收拾好了 ✓</div>';
+  if (S.bagDone[T]) h += '<div class="card" style="text-align:center;color:var(--brand-dark)">今晚的书包已经收拾好了 ✓ +10 分已记录</div>';
   else if (!tonight) h += '<div class="card" style="text-align:center;color:var(--ink2)">今天是' + WD_FULL[wdOf(T)] + '，不用收拾书包，好好休息。</div>';
   return h;
 }
@@ -1714,7 +1769,6 @@ function draftsHtml() {
       '<div class="hd" style="margin-bottom:8px">' +
         '<input type="date" data-d="from" data-i="' + i + '" value="' + d.from + '" style="flex:1" title="开始日期">' +
         '<input type="date" data-d="to" data-i="' + i + '" value="' + d.to + '" style="flex:1" title="截止日期">' +
-        '<input type="number" data-d="points" data-i="' + i + '" value="' + d.points + '" style="width:78px" title="完成得分">' +
         '<input type="number" data-d="target" data-i="' + i + '" value="' + (d.target || 1) + '" min="1" style="width:78px" title="完成次数">' +
       '</div>' +
       '<div class="hd" style="margin-bottom:6px"><select data-d="tpl" data-i="' + i + '" style="flex:1">' + opts + '</select></div>' +
@@ -1725,7 +1779,7 @@ function draftsHtml() {
         '<img src="' + src + '" alt="附图">').join('') + '</div>' +
       '<label class="btn small" style="display:inline-flex;margin-top:8px">＋ 老师发的图片' +
         '<input class="hidden-file" type="file" accept="image/*" multiple data-dimg="' + i + '"></label>' +
-      '<div class="muted" style="font-size:12.5px;margin-top:6px">日期＝开始/截止；积分＝整张卡完成得分；次数 &gt; 1 时改为「每完成一次点一次」。</div>' +
+      '<div class="muted" style="font-size:12.5px;margin-top:6px">日期＝开始/截止；次数 &gt; 1 时改为「每完成一次点一次」。积分按每项 ' + 5 + ' 分自动计算。</div>' +
       '</div>';
   });
   h += '<div class="btn-row" style="margin-top:14px"><button class="btn primary" data-a="draft-save">保存这 ' + importDrafts.length + ' 项</button>' +
@@ -1770,6 +1824,19 @@ function matchTemplate(subject, title) {
   // 「口算本第32页 第1-5题」这类是具体任务，不套用通用步骤模板
   if (/(第\s*\d+\s*页|\d+\s*题|P\.?\s*\d+)/.test(title)) return null;
   return S.templates.find(t => t.subject === subject && t.keyword && title.indexOf(t.keyword) === 0) || null;
+}
+
+/* 积分一律自动算：每项/每次 5 分；次数任务按次数算 */
+function autoPointsOf(steps, target) {
+  const n = (steps || []).filter(x => !String(x).startsWith('#')).length;
+  const tg = Math.max(1, +target || 1);
+  return 5 * Math.max(1, tg > 1 ? tg : n);
+}
+
+function autoPointsOfTask(t) {
+  const n = (t.steps || []).filter(x => !x.head).length;
+  const tg = Math.max(1, +t.target || 1);
+  return 5 * Math.max(1, t.mode === 'count' || t.type === 'weekly' ? tg : n);
 }
 
 function parseHomework(raw) {
@@ -1936,7 +2003,7 @@ function parseHomework(raw) {
         title: it.title.replace(/[，,]?\s*每次\s*\d+\s*分钟/, '').replace(/\s*,?\s*\d{1,2}\s*次$/, ''),
         steps: ['完成'],
         note: noteM ? noteM[0] : '',
-        from: T, to: T, points: 5, target: n, templateId: '', images: []
+        from: T, to: T, points: autoPointsOf(['完成'], n), target: n, templateId: '', images: []
       });
     });
 
@@ -1973,12 +2040,7 @@ function parseHomework(raw) {
     }
     if (!steps.length) steps = ['完成'];
 
-    const realStepCount = steps.filter(x => !x.startsWith('#')).length;
-    let points = realStepCount >= 5 ? 10 : realStepCount >= 3 ? 8 : realStepCount === 2 ? 6 : 5;
-    if (single && tplId) {
-      const tpl = S.templates.find(x => x.id === tplId);
-      if (tpl && tpl.points) points = tpl.points;
-    }
+    let points = autoPointsOf(steps, 1);
     drafts.push({
       subject: sub, title: title, steps: steps, note: '',
       from: T, to: T, points: points, target: 1, templateId: tplId, images: []
@@ -2005,14 +2067,13 @@ function bind() {
     const i = +el.dataset.i, k = el.dataset.d;
     el.addEventListener('input', () => {
       if (!importDrafts || !importDrafts[i]) return;
-      if (k === 'steps') { importDrafts[i].steps = el.value.split('\n').map(s => s.trim()).filter(Boolean); importDrafts[i].templateId = ''; }
-      else if (k === 'points') importDrafts[i].points = Math.max(0, +el.value || 5);
-      else if (k === 'target') importDrafts[i].target = Math.max(1, +el.value || 1);
+      if (k === 'steps') { importDrafts[i].steps = el.value.split('\n').map(s => s.trim()).filter(Boolean); importDrafts[i].templateId = ''; importDrafts[i].points = autoPointsOf(importDrafts[i].steps, importDrafts[i].target); }
+      else if (k === 'target') { importDrafts[i].target = Math.max(1, +el.value || 1); importDrafts[i].points = autoPointsOf(importDrafts[i].steps, importDrafts[i].target); }
       else if (k === 'note') importDrafts[i].note = el.value;
       else if (k === 'tpl') {
         const tpl = S.templates.find(t => t.id === el.value);
         importDrafts[i].templateId = tpl ? tpl.id : '';
-        if (tpl) { importDrafts[i].steps = tpl.steps.slice(); importDrafts[i].points = tpl.points || importDrafts[i].points; }
+        if (tpl) { importDrafts[i].steps = tpl.steps.slice(); importDrafts[i].points = autoPointsOf(importDrafts[i].steps, 1); }
         render();
       }
       else importDrafts[i][k] = el.value;
@@ -2174,8 +2235,7 @@ document.addEventListener('click', e => {
       if (ckDone(c, TODAY())) {
         delete S.checkinLogs[k];
         delete S.checkinStepLogs[k];
-        const i = S.ledger.findIndex(x => x.kind === 'checkin' && x.ref === k);
-        if (i > -1) S.ledger.splice(i, 1);
+        S.ledger = S.ledger.filter(x => !(x.kind === 'checkin' && String(x.ref).indexOf('ck:' + k) === 0));
         save(); render(true); break;
       }
       if ((c.steps || []).length) {
@@ -2183,8 +2243,6 @@ document.addEventListener('click', e => {
         c.steps.forEach(x => { box[x.id] = true; });
       } else {
         S.checkinLogs[k] = { done: true, at: new Date().toISOString() };
-        addLedger(c.points || 2, '打卡《' + c.title + '》', 'checkin', k);
-        toast('打卡成功 +' + (c.points || 2));
       }
       ckSync(c, TODAY());
       save(); render(true); break;
@@ -2211,8 +2269,8 @@ document.addEventListener('click', e => {
       const d = el.dataset.day;
       if (S.bagDone[d]) break;
       S.bagDone[d] = true;
-      addLedger(3, '按课表收拾书包', 'bag', d);
-      save(); render(true); toast('书包收拾完成 +3');
+      addLedger(10, '按课表收拾书包', 'bag', d);
+      save(); render(true); toast('书包收拾完成 +10');
       break;
     }
 
@@ -2333,12 +2391,12 @@ document.addEventListener('click', e => {
       $$('#etTplPick .tplopt').forEach(b => b.classList.toggle('on', b === el));
       taskDraft.templateId = el.dataset.id || '';
       const t = S.templates.find(x => x.id === taskDraft.templateId);
-      const st = $('#etSteps'), pt = $('#etPoints'), sb = $('#etSubj');
+      const st = $('#etSteps'), sb = $('#etSubj');
       if (t) {
         if (st) st.value = (t.steps || []).map(x => String(x)).join('\n');
-        if (pt) pt.value = t.points || 5;
         if (sb && !sb.value) sb.value = t.subject;
       } else if (st) { st.value = ''; }
+      syncTaskPointsHint();
       break;
     }
     case 'save-task': saveTaskEdit(); break;
@@ -2455,7 +2513,7 @@ function saveDrafts() {
         : { id: uid('st'), text: s, head: false, done: false, doneAt: null }),
       note: d.note || '',
       images: (d.images || []).slice(), photos: [],
-      points: d.points || 5,
+      points: autoPointsOf(steps, d.target || 1),
       templateId: d.templateId || '',
       awarded: false, penalized: false,
       createdAt: new Date().toISOString()
@@ -2481,7 +2539,7 @@ function addCheckin() {
     .map(text => ({ id: uid('cst'), text: text }));
   S.checkins.push({
     id: uid('ck'), subject: subj.trim() || '打卡', title: title.trim(), steps: steps,
-    days: days.sort(), points: 2, active: true, startDate: TODAY(), endDate: null
+    days: days.sort(), points: 5, active: true, startDate: TODAY(), endDate: null
   });
   save(); render(true); toast('打卡任务已添加');
 }
@@ -2528,6 +2586,10 @@ function openModal(title, body) {
 }
 function closeModal() { $('#modal').classList.remove('on'); }
 function bindModal() {
+  const st = $('#etSteps');
+  if (st) st.addEventListener('input', () => { syncTaskPointsHint(); });
+  const tg = $('#etTarget');
+  if (tg) tg.addEventListener('input', () => { syncTaskPointsHint(); });
   const fi = $('#etImgFile');
   if (fi) fi.addEventListener('change', async ev => {
     const files = Array.from(ev.target.files || []);
@@ -2590,14 +2652,14 @@ function clearTtCell() {
 /* ---------- 模板 ---------- */
 function openTplEdit(id) {
   const t = id ? S.templates.find(x => x.id === id) : null;
-  tplDraft = t ? JSON.parse(JSON.stringify(t)) : { id: uid('tp'), name: '', subject: '语文', keyword: '', steps: [''], points: 5 };
+  tplDraft = t ? JSON.parse(JSON.stringify(t)) : { id: uid('tp'), name: '', subject: '语文', keyword: '', steps: [''] };
   openModal(id ? '编辑模板' : '新建模板',
     '<div class="rowline"><div class="field flex1"><label>模板名称</label><input id="tpName" value="' + esc(tplDraft.name) + '" placeholder="如 语文预习"></div>' +
     '<div class="field" style="width:110px"><label>科目</label><input id="tpSubj" value="' + esc(tplDraft.subject) + '" placeholder="语文"></div></div>' +
-    '<div class="rowline"><div class="field flex1"><label>匹配关键词</label><input id="tpKey" value="' + esc(tplDraft.keyword) + '" placeholder="如 预习"></div>' +
-    '<div class="field" style="width:100px"><label>积分</label><input id="tpPoints" type="number" min="0" value="' + (tplDraft.points || 5) + '"></div></div>' +
+    '<div class="field"><label>匹配关键词</label><input id="tpKey" value="' + esc(tplDraft.keyword) + '" placeholder="如 预习"></div>' +
     '<div class="muted" style="font-size:12.5px;margin-bottom:10px">导入作业时，科目＋标题里出现这个关键词，就自动用下面的步骤。</div>' +
     '<div class="muted" style="font-size:12.5px;margin-bottom:10px">以 <b>#</b> 开头的一行是<b>分组标题</b>（如「#一读：读课文至少3遍」），标题只显示、不编号也不勾选。</div>' +
+    '<div class="muted" style="font-size:12.5px;margin-bottom:10px">积分不用设：每个步骤自动 5 分，几步就是几分。</div>' +
     '<div class="field"><label>固定步骤（每行一步，# 开头为标题）</label><textarea id="tpSteps" rows="8" placeholder="#一读">' + esc(tplDraft.steps.join('\n')) + '</textarea></div>' +
     '<div class="btn-row"><button class="btn primary" data-a="tpl-save">保存</button>' +
     '<button class="btn ghost" data-a="modal-close">取消</button></div>');
@@ -2606,12 +2668,11 @@ function saveTplEdit() {
   const name = (($('#tpName') || {}).value || '').trim();
   const subj = (($('#tpSubj') || {}).value || '').trim();
   const key = (($('#tpKey') || {}).value || '').trim();
-  const pts = +($('#tpPoints') || {}).value || 5;
   const steps = (($('#tpSteps') || {}).value || '').split('\n').map(s => s.trim()).filter(Boolean);
   if (!name) { toast('填模板名称'); return; }
   if (!steps.length) { toast('至少写一个步骤'); return; }
   const exist = S.templates.find(x => x.id === tplDraft.id);
-  const obj = { id: tplDraft.id, name: name, subject: subj || '其他', keyword: key || name, points: pts, steps: steps };
+  const obj = { id: tplDraft.id, name: name, subject: subj || '其他', keyword: key || name, steps: steps };
   if (exist) Object.assign(exist, obj); else S.templates.push(obj);
   save(); closeModal(); render(true); toast('模板已保存');
 }
@@ -2634,7 +2695,7 @@ function openTaskEdit(id) {
     taskDraft = JSON.parse(JSON.stringify(t));
     taskDraft.cycle = t.type === 'weekly' ? 'weekly' : (t.type === 'range' ? 'range' : 'daily');
   } else {
-    taskDraft = { id: uid('t'), subject: '语文', title: '', from: T, to: T, points: 5, target: 1, mode: 'steps', steps: [], note: '', images: [], cycle: 'daily', type: 'daily' };
+    taskDraft = { id: uid('t'), subject: '语文', title: '', from: T, to: T, target: 1, mode: 'steps', steps: [], note: '', images: [], cycle: 'daily', type: 'daily' };
   }
   const curTpl = taskDraft.templateId || '';
   let h = '';
@@ -2651,9 +2712,9 @@ function openTaskEdit(id) {
   h += '<div class="rowline">' +
     '<div class="field flex1" id="etFromWrap"><label id="etFromLbl">开始</label><input type="date" id="etFrom" value="' + taskDraft.from + '"></div>' +
     '<div class="field flex1" id="etToWrap"><label id="etToLbl">截止</label><input type="date" id="etTo" value="' + (taskDraft.to || '') + '"></div>' +
-    '<div class="field" style="width:84px"><label>积分</label><input type="number" id="etPoints" value="' + (taskDraft.points || 5) + '"></div>' +
     '<div class="field" style="width:84px" id="etTargetWrap"><label id="etTargetLbl">次数</label><input type="number" id="etTarget" min="1" value="' + (taskDraft.target || 1) + '"></div>' +
     '</div>';
+  h += '<div class="muted" id="etPtsHint" style="font-size:12.5px;margin:-2px 0 8px"></div>';
   h += '<div class="field" id="etStepsWrap"><label>步骤（每行一个，# 开头为分组标题）</label><textarea id="etSteps" rows="8">' +
     esc((taskDraft.steps || []).map(s => (s.head ? '#' : '') + s.text).join('\n')) + '</textarea></div>';
   h += '<div class="field"><label>备注</label><input id="etNote" value="' + esc(taskDraft.note || '') + '"></div>';
@@ -2665,6 +2726,15 @@ function openTaskEdit(id) {
   syncTaskCycleUI();
 }
 
+function syncTaskPointsHint() {
+  const el = $('#etPtsHint');
+  if (!el) return;
+  const cycle = taskDraft.cycle || 'daily';
+  const n = cycle === 'daily'
+    ? Math.max(1, (($('#etSteps') || {}).value || '').split('\n').map(x => x.trim()).filter(Boolean).filter(x => !x.startsWith('#')).length)
+    : Math.max(1, +((($('#etTarget') || {}).value) || 1));
+  el.innerHTML = '自动计分：共 <b>' + n + '</b> ' + (cycle === 'daily' ? '项' : '次') + '，每完成 1 ' + (cycle === 'daily' ? '项' : '次') + ' +5 分，总分 <b>' + (5 * n) + '</b> 分。';
+}
 function syncTaskCycleUI() {
   const c = taskDraft.cycle || 'daily';
   const hint = {
@@ -2682,6 +2752,7 @@ function syncTaskCycleUI() {
   if ($('#etTargetLbl')) $('#etTargetLbl').textContent = c === 'weekly' ? '每周次数' : '次数';
   if ($('#etCycleHint')) $('#etCycleHint').textContent = hint;
   $$('#etCycle .chip').forEach(b => b.classList.toggle('on', b.dataset.v === c));
+  syncTaskPointsHint();
 }
 
 function saveTaskEdit() {
@@ -2702,7 +2773,6 @@ function saveTaskEdit() {
   const cycle = taskDraft.cycle || (t.type === 'weekly' ? 'weekly' : (t.type === 'range' ? 'range' : 'daily'));
   t.from = ($('#etFrom') || {}).value || t.from;
   const toVal = ($('#etTo') || {}).value || '';
-  t.points = +($('#etPoints') || {}).value || 5;
   const tg = Math.max(1, +($('#etTarget') || {}).value || 1);
   if (cycle === 'daily') {
     t.to = t.from; t.type = 'daily'; t.target = 1; t.mode = 'steps';
@@ -2722,6 +2792,7 @@ function saveTaskEdit() {
       ? { id: uid('st'), text: txt.replace(/^#\s*/, ''), head: true, done: false, doneAt: null }
       : { id: uid('st'), text: txt, head: false, done: !!oldDone[txt], doneAt: null });
   if (!t.steps.some(s => !s.head)) t.steps.push({ id: uid('st'), text: '完成', head: false, done: false, doneAt: null });
+  t.points = autoPointsOfTask(t);
   if (isNew) S.tasks.push(t);
   checkAward(t);
   save(); closeModal(); render(true); toast(isNew ? '作业已创建' : '已保存');
