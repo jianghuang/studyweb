@@ -278,6 +278,13 @@ table.tt td.today{background:#fbfdf9}
 
 .ptline{font-size:12.5px;color:var(--ink3);margin-top:4px}
 
+/* 今日页云端同步卡 */
+.syncbar{padding:14px 16px}
+.syncbar .sb-title{font-size:14.5px;font-weight:700;color:var(--ink)}
+.syncbar .sb-ok{color:var(--brand-dark)}
+.syncbar .sb-warn{color:#c2410c}
+.syncbar .sb-hint{font-size:12.5px;color:var(--ink3);line-height:1.6;margin-top:4px}
+
 </style>
 </head>
 <body>
@@ -403,8 +410,7 @@ function save() {
 const GH_KEY = 'homework_keeper_gh_v1';
 const SYNC_KEY = 'homework_keeper_sync_v1';
 const GH_API = 'https://api.github.com';
-const sync = { syncedAt: 0, dirty: false, busy: false };
-let syncTimer = null;
+const sync = { syncedAt: 0, remoteAt: 0, dirty: false, busy: false };
 
 function ghCfg() {
   try {
@@ -430,11 +436,12 @@ function syncRead() {
   try {
     const m = JSON.parse(localStorage.getItem(SYNC_KEY) || 'null') || {};
     sync.syncedAt = +m.syncedAt || 0;
+    sync.remoteAt = +m.remoteAt || 0;
     sync.dirty = !!m.dirty;
   } catch (e) {}
 }
 function syncWrite() {
-  try { localStorage.setItem(SYNC_KEY, JSON.stringify({ syncedAt: sync.syncedAt, dirty: sync.dirty })); } catch (e) {}
+  try { localStorage.setItem(SYNC_KEY, JSON.stringify({ syncedAt: sync.syncedAt, remoteAt: sync.remoteAt, dirty: sync.dirty })); } catch (e) {}
 }
 function hasLocalData() { return !!(S.tasks.length || S.checkins.length || S.ledger.length || S.redemptions.length); }
 
@@ -529,24 +536,24 @@ function cloudChip(state) {
   if (!el) return;
   if (!ghReady()) { el.style.display = 'none'; return; }
   el.style.display = 'inline';
-  const label = state === '已同步' ? '☁ 已同步' : state === '待同步' ? '☁ 待同步' : state === '同步中' ? '☁ 同步中' : (sync.dirty ? '☁ 待同步' : '☁ 已同步');
-  el.className = 'sync-chip' + (label.indexOf('已同步') > -1 ? ' ok' : label.indexOf('待') > -1 ? ' wait' : '');
-  el.textContent = label;
+  const auto = sync.remoteAt > (sync.syncedAt || 0) ? '云端有更新' : (sync.dirty ? '待上传' : '已同步');
+  const label = state || auto;
+  el.className = 'sync-chip' + (label === '已同步' ? ' ok' : label === '同步中' ? '' : ' wait');
+  el.textContent = '☁ ' + label;
   el.title = 'GitHub 云端备份';
 }
 function markDirty() {
   if (!ghReady()) return;
   sync.dirty = true;
   syncWrite();
-  cloudChip('待同步');
-  clearTimeout(syncTimer);
-  syncTimer = setTimeout(function () { pushSync(false); }, 1500);
+  cloudChip('待上传');
 }
 function ghStatusText() {
   const c = ghCfg();
   if (!c) return '未配置。填好仓库和令牌后点「保存并测试」。';
   const t = sync.syncedAt ? new Date(sync.syncedAt).toLocaleString('zh-CN') : '还没同步过';
-  return '已启用 ' + c.owner + '/' + c.repo + ' · ' + (sync.dirty ? '有改动待上传' : '上次同步 ' + t);
+  const r = sync.remoteAt ? new Date(sync.remoteAt).toLocaleString('zh-CN') : '未知';
+  return '已启用 ' + c.owner + '/' + c.repo + ' · 本机上次上传 ' + t + ' · 云端版本 ' + r + (sync.dirty ? ' · 本机有改动待上传' : '') + (sync.remoteAt > sync.syncedAt ? ' · 云端有更新' : '');
 }
 function ghStatus(extra) {
   const el = $('#ghStatus');
@@ -564,6 +571,7 @@ async function pushSync(force) {
     await ghPut();
     sync.dirty = false;
     sync.syncedAt = Date.now();
+    sync.remoteAt = sync.syncedAt;
     syncWrite();
     cloudChip('已同步');
     if (force) toast('云端已更新');
@@ -582,6 +590,7 @@ function adoptRemote(remote) {
   persistLocal();
   sync.dirty = false;
   sync.syncedAt = remote.savedAt || Date.now();
+  sync.remoteAt = Math.max(sync.remoteAt, remote.savedAt || 0);
   syncWrite();
   render(true);
   toast('已从云端恢复数据');
@@ -606,23 +615,22 @@ async function pullSync(manual) {
   }
 }
 
+/* 启动只读取云端版本号与内容，绝不自动上传或覆盖本机 */
 async function cloudBoot() {
   if (!ghReady()) return;
   try {
     const remote = await ghPull();
-    if (!remote) {
-      if (hasLocalData()) await pushSync(true);
-    } else if (!hasLocalData()) {
+    if (!remote) { cloudChip(hasLocalData() ? '待上传' : ''); return; }
+    sync.remoteAt = remote.savedAt || Date.now();
+    if (!hasLocalData() && !sync.dirty) {
       adoptRemote(remote);
-    } else if (remote.savedAt > savedAt) {
-      if (sync.dirty) await pushSync(true); else adoptRemote(remote);
-    } else if (sync.dirty || savedAt > remote.savedAt) {
-      await pushSync(true);
+    } else if (remote.savedAt > (sync.syncedAt || 0) && !sync.dirty) {
+      cloudChip('云端有更新');
     } else {
-      sync.syncedAt = Math.max(sync.syncedAt, remote.savedAt);
-      syncWrite();
+      cloudChip();
     }
-  } catch (e) { /* 离线时静默，下次保存自动重试 */ }
+    syncWrite();
+  } catch (e) { /* 离线时静默 */ }
   cloudChip();
 }
 
@@ -634,21 +642,27 @@ async function saveGhCfg() {
   const p = parseRepo(repoRaw);
   if (!p || !token) { ghStatus('请填写「账号/仓库名」和访问令牌'); return; }
   ghCfgSet({ owner: p.owner, repo: p.repo, branch: branch, path: path, token: token });
-  sync.dirty = true; syncWrite();
   ghStatus('连接中…');
   try {
     const remote = await ghPull();
     if (remote && !hasLocalData()) {
+      sync.remoteAt = remote.savedAt || Date.now();
+      syncWrite();
       adoptRemote(remote);
-      ghStatus('连接成功，已恢复云端数据');
+      ghStatus('连接成功，已取回云端数据（本机原本是空的）');
+    } else if (remote) {
+      sync.remoteAt = remote.savedAt || Date.now();
+      syncWrite();
+      const newer = sync.remoteAt > (sync.syncedAt || 0);
+      ghStatus('连接成功。不会自动上传：请到「今日」页点「上传本机」或「下载云端」' + (newer ? '（云端已有较新的数据，上传前会再确认）' : ''));
     } else {
-      const ok = await pushSync(true);
-      ghStatus(ok ? '连接成功，本机数据已上传' : '连接成功，但上传失败，稍后可点「立即上传」');
+      sync.dirty = hasLocalData();
+      syncWrite();
+      ghStatus('连接成功，云端还没有备份文件；到「今日」页点「上传本机」建立第一份');
     }
     cloudChip();
   } catch (e) {
     ghStatus('连接失败：' + e.message);
-    cloudChip('待同步');
   }
 }
 
@@ -829,9 +843,7 @@ async function boot() {
   rebuildTaskPoints();
   render(false);
   await cloudBoot();
-  window.addEventListener('pagehide', function () { if (ghReady() && sync.dirty) pushSync(false); });
-  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'hidden' && ghReady() && sync.dirty) pushSync(false); });
-  window.addEventListener('online', function () { if (ghReady() && sync.dirty) pushSync(false); });
+  /* 不自动上传：只在明确点按钮时同步，避免覆盖家长刚更新的云端数据 */
 }
 
 /* ---------- 提示 ---------- */
@@ -1120,6 +1132,21 @@ function emptyBox(a, b) {
 /* =========================================================
    今日
    ========================================================= */
+function syncBar() {
+  if (!ghReady()) return '';
+  const newer = sync.remoteAt > (sync.syncedAt || 0);
+  const local = new Date().toLocaleString('zh-CN');
+  const fmt = x => x ? new Date(x).toLocaleString('zh-CN') : '从未';
+  const state = newer ? '云端有更新' : (sync.dirty ? '本机有修改待上传' : '本机与云端一致');
+  return '<div class="card syncbar">' +
+    '<div class="sb-title">☁ 云端备份 · <span class="' + (newer ? 'sb-warn' : 'sb-ok') + '">' + state + '</span></div>' +
+    '<div class="sb-hint">本机上次上传 ' + fmt(sync.syncedAt) + '；云端版本 ' + fmt(sync.remoteAt) + '。不会自动同步，需自己点按钮。</div>' +
+    '<div class="btn-row" style="margin-top:8px">' +
+      '<button class="btn small primary" data-a="cloud-upload">⬆ 上传本机</button>' +
+      '<button class="btn small" data-a="cloud-download">⬇ 下载云端</button>' +
+    '</div></div>';
+}
+
 function viewToday() {
   const T = TODAY();
   const daily = S.tasks.filter(t => t.type === 'daily' && t.from === T && !isDone(t));
@@ -1142,6 +1169,8 @@ function viewToday() {
     '<div class="bar"><i style="width:' + pct + '%"></i></div>' +
     '<div class="ov-num">' + (mustItems ? '必做完成 ' + mustDone + ' / ' + mustItems + ' 项 · ' + pct + '%' : '家长可去「导入作业」') + '</div>' +
     '</div><div class="ov-side"><b>' + (period.length + weekly.length) + '</b><span>项期限 / 每周</span></div></div>';
+
+  h += syncBar();
 
   h += secTitle('今日必做 · 今天要完成', cks.length ? cks.length + ' 项打卡' : '');
   const todayList = daily.concat(doneToday).sort((a, b) => (isDone(a) - isDone(b)));
@@ -1744,7 +1773,7 @@ function viewParent() {
   h += pcard('⑨', '管理与同步', cfg ? '云端已启用' : '',
     '<div class="hint">云端备份和家长设置都在这里。数据同时写入浏览器存储（localStorage + IndexedDB）；清缓存前建议配好云端或导出备份。</div>' +
     '<div class="sub-h">云端同步（GitHub）</div>' +
-    '<div class="muted" style="font-size:12.5px;margin:2px 0 10px">数据提交到你自己的仓库（建议私有）。令牌只存在本机浏览器，不会写进页面和导出备份。</div>' +
+    '<div class="muted" style="font-size:12.5px;margin:2px 0 10px">数据提交到你自己的仓库（建议私有）。令牌只存在本机浏览器，不会写进页面和导出备份。<b>不会自动上传</b>：日常在「今日」页点「⬆ 上传本机」或「⬇ 下载云端」，避免多台设备互相覆盖。</div>' +
     '<div class="field"><label>仓库（账号/仓库名）</label><input id="ghRepo" value="' + esc(cfgRepo) + '" placeholder="例如 yourname/homework-data" autocomplete="off"></div>' +
     '<div class="rowline"><div class="field flex1"><label>文件路径</label><input id="ghPath" value="' + esc(cfgPath) + '"></div>' +
     '<div class="field" style="width:110px"><label>分支</label><input id="ghBranch" value="' + esc(cfgBranch) + '"></div></div>' +
@@ -2494,6 +2523,18 @@ document.addEventListener('click', e => {
       save(); render(true); toast('已忽略这项逾期');
       break;
     }
+    case 'cloud-upload': {
+      if (!ghReady()) { toast('先在家长 → 管理与同步里配置云端'); break; }
+      if (sync.remoteAt > (sync.syncedAt || 0) && !confirm('云端版本比本机上次上传的更新，上传会用本机覆盖云端，确定？')) break;
+      pushSync(true).then(() => render(true));
+      break;
+    }
+    case 'cloud-download': {
+      if (!ghReady()) { toast('先在家长 → 管理与同步里配置云端'); break; }
+      if (sync.dirty && !confirm('本机有还没上传的修改，下载会用云端覆盖本机，确定？')) break;
+      pullSync(true).then(() => render(true));
+      break;
+    }
     case 'penalty': openPenalty(id); break;
     case 'save-penalty': savePenalty(); break;
 
@@ -2502,7 +2543,7 @@ document.addEventListener('click', e => {
     case 'gh-pull': pullSync(true); break;
     case 'gh-off': {
       if (!confirm('停用云端同步？本机数据不受影响，只是不再自动上传。')) break;
-      ghCfgSet(null); sync.dirty = false; sync.syncedAt = 0; syncWrite();
+      ghCfgSet(null); sync.dirty = false; sync.syncedAt = 0; sync.remoteAt = 0; syncWrite();
       render(); toast('已停用云端同步');
       break;
     }
@@ -2715,14 +2756,19 @@ function openTplEdit(id) {
     '<div class="rowline"><div class="field flex1"><label>模板名称</label><input id="tpName" value="' + esc(tplDraft.name) + '" placeholder="如 语文预习"></div>' +
     '<div class="field" style="width:110px"><label>科目</label><input id="tpSubj" value="' + esc(tplDraft.subject) + '" placeholder="语文"></div></div>' +
     '<div class="rowline"><div class="field flex1"><label>匹配关键词</label><input id="tpKey" value="' + esc(tplDraft.keyword) + '" placeholder="如 预习"></div>' +
-    '<div class="field" style="width:96px"><label>总积分</label><input id="tpPoints" type="number" min="1" value="' + (tplDraft.points || 5) + '"></div></div>' +
+    '<div class="field" style="width:96px"><label>总积分</label><input id="tpPoints" type="number" min="1" value="' + (tplDraft.points || 5 * Math.max(1, (tplDraft.steps || []).filter(x => !String(x).startsWith('#')).length)) + '"></div></div>' +
     '<div class="muted" id="tpPtsHint" style="font-size:12.5px;margin-bottom:10px"></div>' +
     '<div class="muted" style="font-size:12.5px;margin-bottom:10px">导入作业时，科目＋标题里出现这个关键词，就自动用下面的步骤。</div>' +
     '<div class="muted" style="font-size:12.5px;margin-bottom:10px">以 <b>#</b> 开头的一行是<b>分组标题</b>（如「#一读：读课文至少3遍」），标题只显示、不编号也不勾选。</div>' +
     '<div class="field"><label>固定步骤（每行一步，# 开头为标题）</label><textarea id="tpSteps" rows="8" placeholder="#一读">' + esc(tplDraft.steps.join('\n')) + '</textarea></div>' +
     '<div class="btn-row"><button class="btn primary" data-a="tpl-save">保存</button>' +
     '<button class="btn ghost" data-a="modal-close">取消</button></div>');
-  if (!id) { tplDraft.points = 5; const p0 = $('#tpPoints'); if (p0) p0.value = 5; }
+  if (!id) { tplDraft.points = null; const p0 = $('#tpPoints'); if (p0) p0.value = 5; }
+  if (id && !tplDraft.points) {
+    const p0 = $('#tpPoints');
+    const n0 = Math.max(1, (tplDraft.steps || []).filter(x => !String(x).startsWith('#')).length);
+    if (p0) p0.value = 5 * n0;
+  }
   tplPtsTouched = false;
   const ts = $('#tpSteps'), tp = $('#tpPoints');
   if (ts) ts.addEventListener('input', () => {
@@ -2876,7 +2922,8 @@ function saveTaskEdit() {
       ? { id: uid('st'), text: txt.replace(/^#\s*/, ''), head: true, done: false, doneAt: null }
       : { id: uid('st'), text: txt, head: false, done: !!oldDone[txt], doneAt: null });
   if (!t.steps.some(s => !s.head)) t.steps.push({ id: uid('st'), text: '完成', head: false, done: false, doneAt: null });
-  t.points = Math.max(1, Math.round(+taskDraft.points || 0)) || autoPointsOfTask(t);
+  const ptsDraft = Math.round(+taskDraft.points || 0);
+  t.points = ptsDraft > 0 ? ptsDraft : autoPointsOfTask(t);
   if (isNew) S.tasks.push(t);
   checkAward(t);
   save(); closeModal(); render(true); toast(isNew ? '作业已创建' : '已保存');
