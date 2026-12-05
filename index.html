@@ -872,8 +872,7 @@ async function boot() {
   savedAt = (chosen && chosen.savedAt) || 0;
   syncRead();
   cleanupExpiredMedia();
-  rebuildTaskPoints();
-  dedupeLedger();
+  resettleLedger();
   render(false);
   /* 自动、静默、绝不互相覆盖的同步：孩子完全不用管 */
   if (ghReady()) queueSync(1200);
@@ -891,9 +890,15 @@ function toast(msg) {
 
 /* ---------- 积分 ---------- */
 const balance = () => S.ledger.reduce((n, e) => n + e.delta, 0);
-function addLedger(delta, reason, kind, ref) {
-  S.ledger.unshift({ id: uid('ld'), at: new Date().toISOString(), delta: delta, reason: reason, kind: kind || 'manual', ref: ref || '' });
+/* 自动生成的流水用固定 id 和时间（都从数据里推出来），
+   这样两台设备各算一遍结果一模一样，不会你推我我推你地来回同步 */
+function addLedger(delta, reason, kind, ref, at, fid) {
+  S.ledger.unshift({
+    id: fid || uid('ld'), at: at || new Date().toISOString(),
+    delta: delta, reason: reason, kind: kind || 'manual', ref: ref || ''
+  });
 }
+const isoOf = ts => new Date(+ts || Date.now()).toISOString();
 
 /* ---------- 进度 ---------- */
 function weeklyLogs(t, dateStr) {
@@ -928,9 +933,9 @@ function recalcTaskPoints(t) {
   const pre = ptPrefix(t);
   const want = [];
   if (t.type === 'weekly' || t.mode === 'count') {
-    (t.logs || []).forEach(l => want.push({ ref: pre + 'd' + l.date }));
+    (t.logs || []).forEach(l => want.push({ ref: pre + 'd' + l.date, at: l.at || isoOf(l.ts) }));
   } else {
-    (t.steps || []).forEach(st => { if (!st.head && st.done) want.push({ ref: pre + 's' + st.id }); });
+    (t.steps || []).forEach(st => { if (!st.head && st.done) want.push({ ref: pre + 's' + st.id, at: st.doneAt || isoOf(st.dt) }); });
   }
   const w = t.type === 'weekly' ? weekSpan(TODAY()) : null;
   for (let i = S.ledger.length - 1; i >= 0; i--) {
@@ -953,7 +958,7 @@ function recalcTaskPoints(t) {
     const val = i === nAll - 1 ? rest : per;
     const e = S.ledger.find(y => y.kind === 'task' && y.ref === x.ref);
     if (e) { e.delta = val; return; }
-    S.ledger.unshift({ id: uid('ld'), at: new Date().toISOString(), delta: val, reason: '完成《' + t.title + '》一项', kind: 'task', ref: x.ref });
+    S.ledger.unshift({ id: 'ld:' + x.ref, at: x.at || isoOf(0), delta: val, reason: '完成《' + t.title + '》一项', kind: 'task', ref: x.ref });
   });
   dedupeLedger();
   t.awarded = isDone(t);
@@ -975,10 +980,35 @@ function dedupeLedger() {
   });
   return removed;
 }
-/* 启动时把旧版“整单加分”的记录换算成分项记录 */
-function rebuildTaskPoints() {
-  S.ledger = S.ledger.filter(e => !(e.kind === 'task' && String(e.ref).indexOf('tp:') !== 0));
+/* 积分只认数据：把「作业 / 打卡 / 书包」这三类流水全部丢掉重算，
+   手动的加分、扣分、兑换、退回保留。这样不管中间同步过几台设备，
+   同一条记录永远只有一条，不会重复计分。 */
+const DERIVED_KINDS = { task: 1, checkin: 1, bag: 1 };
+function resettleLedger() {
+  S.ledger = (S.ledger || []).filter(e => e && !DERIVED_KINDS[e.kind]);
   S.tasks.forEach(t => recalcTaskPoints(t));
+  const dates = {};
+  ['checkinLogs', 'checkinStepLogs'].forEach(k => {
+    Object.keys(S[k] || {}).forEach(key => {
+      const i = key.lastIndexOf('|');
+      if (i > 0) dates[key.slice(0, i) + '|' + key.slice(i + 1)] = 1;
+    });
+  });
+  (S.checkins || []).forEach(c => {
+    Object.keys(dates).forEach(key => {
+      const head = c.id + '|';
+      if (key.indexOf(head) === 0) ckSync(c, key.slice(head.length), true);
+    });
+  });
+  Object.keys(S.bagDone || {}).forEach(d => {
+    if (+S.bagDone[d] > 0 && !S.ledger.some(x => x.kind === 'bag' && x.ref === d)) addLedger(5, '按课表收拾书包', 'bag', d, isoOf(S.bagDone[d]), 'ld:bag:' + d);
+  });
+  dedupeLedger();
+  S.ledger.sort((a, b) => {
+    if (a.at !== b.at) return a.at < b.at ? 1 : -1;
+    if (a.kind !== b.kind) return a.kind < b.kind ? -1 : 1;
+    return (a.ref || '') < (b.ref || '') ? -1 : (a.ref || '') > (b.ref || '') ? 1 : 0;
+  });
 }
 
 /* ---------- 紧迫度 ---------- */
@@ -1037,7 +1067,7 @@ function ckPerPoint(c) {
   const n = Math.max(1, (c.steps || []).length);
   return Math.round(ckTotalPoints(c) / n);
 }
-function ckSync(c, dateStr) {
+function ckSync(c, dateStr, quiet) {
   const k = ckKey(c, dateStr);
   const steps = c.steps || [];
   const pre = 'ck:' + k;
@@ -1049,13 +1079,22 @@ function ckSync(c, dateStr) {
       const val = i === steps.length - 1 ? Math.max(0, totCk - perCk * (steps.length - 1)) : perCk;
       const on = ckStepDone(c, dateStr, st.id);
       const has = S.ledger.some(x => x.kind === 'checkin' && x.ref === ref);
-      if (on && !has) { addLedger(val, '打卡《' + c.title + '》第 ' + (i + 1) + ' 项', 'checkin', ref); added += val; }
+      if (on && !has) {
+        const box = S.checkinStepLogs[k] || {};
+        const ts = (box[st.id] && box[st.id].ts) || 0;
+        addLedger(val, '打卡《' + c.title + '》第 ' + (i + 1) + ' 项', 'checkin', ref, isoOf(ts), 'ld:' + ref);
+        added += val;
+      }
       if (!on && has) S.ledger = S.ledger.filter(x => !(x.kind === 'checkin' && x.ref === ref));
     });
   } else {
     const on = !!(S.checkinLogs[k] && S.checkinLogs[k].done);
     const has = S.ledger.some(x => x.kind === 'checkin' && x.ref === pre);
-    if (on && !has) { addLedger(ckTotalPoints(c), '打卡《' + c.title + '》', 'checkin', pre); added += ckTotalPoints(c); }
+    if (on && !has) {
+      const rec = S.checkinLogs[k] || {};
+      addLedger(ckTotalPoints(c), '打卡《' + c.title + '》', 'checkin', pre, rec.at || isoOf(rec.ts), 'ld:' + pre);
+      added += ckTotalPoints(c);
+    }
     if (!on && has) S.ledger = S.ledger.filter(x => !(x.kind === 'checkin' && x.ref === pre));
   }
   const done = ckDone(c, dateStr);
@@ -1063,7 +1102,7 @@ function ckSync(c, dateStr) {
   S.checkinLogs[k] = done
     ? { done: true, at: prev.at || new Date().toISOString(), ts: prev.ts || Date.now() }
     : { done: false, at: null, ts: prev.ts || 0 };
-  if (done && added) toast('打卡完成 +' + added);
+  if (done && added && !quiet) toast('打卡完成 +' + added);
 }
 function ckStreak(c) {
   let n = 0, d = TODAY();
@@ -1189,8 +1228,12 @@ function emptyBox(a, b) {
    · 积分流水：两边并起来后重算，不会重复也不会丢
    合并结果两边一致，所以不需要「选一份」，也不会互相覆盖。 */
 function pv(x) {
-  if (x && typeof x === 'object' && 'v' in x) return { v: !!x.v, ts: +x.ts || 0 };
   if (typeof x === 'number') return { v: x > 0, ts: x };
+  if (x && typeof x === 'object') {
+    if ('v' in x) return { v: !!x.v, ts: +x.ts || 0 };
+    if ('done' in x) return { v: !!x.done, ts: +x.ts || 0 };   /* 打卡总记录是 {done,at,ts} */
+    return { v: false, ts: 0 };
+  }
   return { v: !!x, ts: 0 };
 }
 function mergeProgFlat(a, b) {
@@ -1222,16 +1265,6 @@ function unionMedia(kind, x, y, del) {
   [].concat(x || [], y || []).forEach(o => {
     const k = mediaKey(kind, o);
     if (seen[k] || (del && del[k])) return;
-    seen[k] = 1; out.push(o);
-  });
-  return out;
-}
-function unionById(x, y) {
-  const out = [], seen = {};
-  (x || []).concat(y || []).forEach(o => {
-    if (!o) return;
-    const k = o.id || o.url || o.src || JSON.stringify(o);
-    if (seen[k]) return;
     seen[k] = 1; out.push(o);
   });
   return out;
@@ -1328,10 +1361,7 @@ function settleMerged(d) {
       ? { done: true, at: r.at || new Date(v.ts || Date.now()).toISOString(), ts: v.ts }
       : { done: false, at: null, ts: v.ts };
   });
-  const flatten = (obj) => {
-    Object.keys(obj || {}).forEach(g => Object.keys(obj[g] || {}).forEach(sid => { obj[g][sid] = pv(obj[g][sid]).v; }));
-  };
-  /* 内部先保持 {v,ts} 参与下次合并；渲染读取已兼容 */
+  /* 内部保持 {v,ts} 参与下次合并；渲染读取已兼容 */
   const keep = JSON.parse(JSON.stringify(S2));
   return keep;
 }
@@ -1390,9 +1420,8 @@ async function syncMergeOnce() {
       savedAt = Math.max(savedAt || 0, remote.savedAt || 0);
       persistLocal();
       snapshotNow();
-      rebuildTaskPoints();
-      dedupeLedger();
       cleanupExpiredMedia();
+      resettleLedger();
       render(true);
     }
     if (mergedStr !== remoteStr) {
@@ -2627,7 +2656,7 @@ document.addEventListener('click', e => {
       const d = el.dataset.day;
       if (S.bagDone[d]) break;
       S.bagDone[d] = Date.now();
-      addLedger(5, '按课表收拾书包', 'bag', d);
+      addLedger(5, '按课表收拾书包', 'bag', d, isoOf(S.bagDone[d]), 'ld:bag:' + d);
       save(); render(true); toast('书包收拾完成 +5');
       break;
     }
