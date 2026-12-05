@@ -48,6 +48,7 @@ button{font-family:inherit;color:inherit}
 .tab{flex:0 0 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;
   border:1px solid transparent;background:transparent;color:#6a7280;padding:9px 15px;border-radius:14px;cursor:pointer;line-height:1.15;transition:background .15s}
 .tab b{font-size:18px;font-weight:600;letter-spacing:.5px}
+.tab{position:relative}
 .tab i{font-style:normal;font-size:10.5px;color:#a4abb6;letter-spacing:.4px}
 .tab.on{background:var(--brand);color:#fff;box-shadow:0 5px 14px rgba(61,143,104,.22)}
 .tab.on i{color:rgba(255,255,255,.82)}
@@ -401,16 +402,75 @@ function persistLocal() {
   idbSet('state', payload);
 }
 function save() {
+  stampChanges();
   savedAt = Date.now();
   persistLocal();
   markDirty();
+}
+
+/* 给改动过的记录打时间戳（多设备合并时判断谁新），快照存在本机，不参与同步 */
+const SNAP_KEY = 'homework_keeper_snap_v1';
+const REC_KINDS = { tasks: 'task', templates: 'tpl', checkins: 'ck', rewards: 'rw' };
+function recSig(r) {
+  const o = {};
+  Object.keys(r).sort().forEach(k => { if (k !== 'u' && k !== 'ft') o[k] = r[k]; });
+  return JSON.stringify(o);
+}
+/* 会逐字段合并的字段，各自记时间：谁最后改的听谁的 */
+const FT_FIELDS = ['title', 'subject', 'note', 'points', 'from', 'to', 'target', 'mode', 'type', 'pardoned', 'penalized', 'keyword', 'name', 'cost', 'active', 'days'];
+function loadSnap() {
+  try { return JSON.parse(localStorage.getItem(SNAP_KEY) || '{}') || {}; } catch (e) { return {}; }
+}
+function stampChanges() {
+  const prev = loadSnap();
+  const first = !Object.keys(prev).length;   /* 首次运行：不盖时间，避免把旧记录当成新改动 */
+  const now = Date.now();
+  const next = {};
+  Object.keys(REC_KINDS).forEach(k => {
+    (S[k] || []).forEach(r => {
+      if (!r || !r.id) return;
+      const sig = recSig(r);
+      const key = k + '|' + r.id;
+      next[key] = sig;
+      if (!r.u) r.u = 0;
+      if (!r.ft) r.ft = {};
+      if (!first && prev[key] && prev[key] !== sig) {
+        let before = null;
+        try { before = JSON.parse(prev[key]); } catch (e) {}
+        if (before) {
+          FT_FIELDS.forEach(f => {
+            if (JSON.stringify(before[f]) !== JSON.stringify(r[f])) r.ft[f] = now;
+          });
+        }
+        r.u = now;
+      }
+    });
+  });
+  const meta = JSON.stringify({ n: S.kidName, p: S.pin, st: S.settings, tt: S.timetable });
+  next['|meta'] = meta;
+  if (!first && prev['|meta'] !== meta) S.metaU = now;
+  try { localStorage.setItem(SNAP_KEY, JSON.stringify(next)); } catch (e) {}
+  return next;
+}
+/* 同步合并后重写快照：只是把"当前状态"记下来，不盖时间戳 */
+function snapshotNow() {
+  const next = {};
+  Object.keys(REC_KINDS).forEach(k => {
+    (S[k] || []).forEach(r => { if (r && r.id) next[k + '|' + r.id] = recSig(r); });
+  });
+  next['|meta'] = JSON.stringify({ n: S.kidName, p: S.pin, st: S.settings, tt: S.timetable });
+  try { localStorage.setItem(SNAP_KEY, JSON.stringify(next)); } catch (e) {}
+}
+function markDeleted(kind, id) {
+  S.tomb = S.tomb || {};
+  S.tomb[kind + ':' + id] = Date.now();
 }
 
 /* ---------- GitHub 云端同步（参考 cankao.html 的直存模式） ---------- */
 const GH_KEY = 'homework_keeper_gh_v1';
 const SYNC_KEY = 'homework_keeper_sync_v1';
 const GH_API = 'https://api.github.com';
-const sync = { syncedAt: 0, remoteAt: 0, dirty: false, busy: false };
+const sync = { syncedAt: 0, remoteAt: 0, dirty: false, busy: false, error: '' };
 
 function ghCfg() {
   try {
@@ -535,8 +595,9 @@ function cloudChip(state) {
   const el = $('#syncChip');
   if (!el) return;
   if (!ghReady()) { el.style.display = 'none'; return; }
+  if (!state && !sync.remoteAt && !sync.syncedAt && !sync.dirty) { el.style.display = 'none'; return; }
   el.style.display = 'inline';
-  const auto = sync.remoteAt > (sync.syncedAt || 0) ? '云端有更新' : (sync.dirty ? '待上传' : '已同步');
+  const auto = sync.remoteAt > (sync.syncedAt || 0) ? '云端已更新' : (sync.dirty ? '待同步' : '已同步');
   const label = state || auto;
   el.className = 'sync-chip' + (label === '已同步' ? ' ok' : label === '同步中' ? '' : ' wait');
   el.textContent = '☁ ' + label;
@@ -547,6 +608,7 @@ function markDirty() {
   sync.dirty = true;
   syncWrite();
   cloudChip('待上传');
+  queueSync(2500);
 }
 function ghStatusText() {
   const c = ghCfg();
@@ -561,10 +623,10 @@ function ghStatus(extra) {
   el.innerHTML = esc(ghStatusText()) + (extra ? '<br><b>' + esc(extra) + '</b>' : '');
 }
 
-async function pushSync(force) {
-  if (!ghReady()) { if (force) toast('先在下面填好 GitHub 仓库和令牌'); return false; }
+async function pushSync(force, quiet) {
+  if (!ghReady()) { if (force && !quiet) toast('先在下面填好 GitHub 仓库和令牌'); return false; }
   if (!force && !sync.dirty) return true;
-  if (sync.busy) { if (force) toast('正在同步，稍等一下'); return false; }
+  if (sync.busy && !quiet) { if (force) toast('正在同步，稍等一下'); return false; }
   sync.busy = true;
   cloudChip('同步中');
   try {
@@ -574,64 +636,14 @@ async function pushSync(force) {
     sync.remoteAt = sync.syncedAt;
     syncWrite();
     cloudChip('已同步');
-    if (force) toast('云端已更新');
+    if (force && !quiet) toast('云端已更新');
     return true;
   } catch (e) {
     sync.dirty = true; syncWrite();
     cloudChip('待同步');
-    if (force) toast('云同步失败：' + e.message);
+    if (force && !quiet) toast('云同步失败：' + e.message);
     return false;
   } finally { sync.busy = false; }
-}
-
-function adoptRemote(remote) {
-  S = normalize(remote.data);
-  savedAt = remote.savedAt || Date.now();
-  persistLocal();
-  sync.dirty = false;
-  sync.syncedAt = remote.savedAt || Date.now();
-  sync.remoteAt = Math.max(sync.remoteAt, remote.savedAt || 0);
-  syncWrite();
-  render(true);
-  toast('已从云端恢复数据');
-}
-
-async function pullSync(manual) {
-  if (!ghReady()) { if (manual) toast('先配置云端'); return; }
-  ghStatus('正在读取云端…');
-  try {
-    const remote = await ghPull();
-    if (!remote) { if (manual) toast('云端还没有备份文件'); ghStatus(); return; }
-    if (manual || remote.savedAt > savedAt || !hasLocalData()) {
-      adoptRemote(remote);
-      ghStatus('已从云端恢复');
-    } else {
-      toast('云端没有比本机更新的数据');
-      ghStatus();
-    }
-  } catch (e) {
-    ghStatus('读取失败：' + e.message);
-    if (manual) toast('读取云端失败：' + e.message);
-  }
-}
-
-/* 启动只读取云端版本号与内容，绝不自动上传或覆盖本机 */
-async function cloudBoot() {
-  if (!ghReady()) return;
-  try {
-    const remote = await ghPull();
-    if (!remote) { cloudChip(hasLocalData() ? '待上传' : ''); return; }
-    sync.remoteAt = remote.savedAt || Date.now();
-    if (!hasLocalData() && !sync.dirty) {
-      adoptRemote(remote);
-    } else if (remote.savedAt > (sync.syncedAt || 0) && !sync.dirty) {
-      cloudChip('云端有更新');
-    } else {
-      cloudChip();
-    }
-    syncWrite();
-  } catch (e) { /* 离线时静默 */ }
-  cloudChip();
 }
 
 async function saveGhCfg() {
@@ -645,22 +657,11 @@ async function saveGhCfg() {
   ghStatus('连接中…');
   try {
     const remote = await ghPull();
-    if (remote && !hasLocalData()) {
-      sync.remoteAt = remote.savedAt || Date.now();
-      syncWrite();
-      adoptRemote(remote);
-      ghStatus('连接成功，已取回云端数据（本机原本是空的）');
-    } else if (remote) {
-      sync.remoteAt = remote.savedAt || Date.now();
-      syncWrite();
-      const newer = sync.remoteAt > (sync.syncedAt || 0);
-      ghStatus('连接成功。不会自动上传：请到「今日」页点「上传本机」或「下载云端」' + (newer ? '（云端已有较新的数据，上传前会再确认）' : ''));
-    } else {
-      sync.dirty = hasLocalData();
-      syncWrite();
-      ghStatus('连接成功，云端还没有备份文件；到「今日」页点「上传本机」建立第一份');
-    }
+    sync.remoteAt = (remote && remote.savedAt) || 0;
+    syncWrite();
+    ghStatus(remote ? '连接成功，云端已有备份（会与云端自动合并，不会互相覆盖）' : '连接成功，云端还没有备份文件，第一次同步会自动建好');
     cloudChip();
+    setTimeout(function () { syncMergeOnce(); }, 300);
   } catch (e) {
     ghStatus('连接失败：' + e.message);
   }
@@ -685,13 +686,14 @@ function sampleTT() {
     ['语文','数学','英语(带课本)','体育','阅读/棋类','音乐/美术','班会']
   ];
   const g = blankTT();
-  const mk = x => {
+  /* 固定 id：两台设备各自生成的默认课表能对上，同步时不会互相"打架" */
+  const mk = (x, d, i, p) => {
     const m = x.match(/^([^\(（]+)(?:\(([^\)）]+)\))?$/);
-    return { id: uid('s'), name: m ? m[1].trim() : x, note: m && m[2] ? m[2] : '' };
+    return { id: 'tt-' + d + '-' + i + '-' + p, name: m ? m[1].trim() : x, note: m && m[2] ? m[2] : '' };
   };
   spec.forEach((row, d) => row.forEach((v, i) => {
     const parts = v.split('/');
-    g[d][i] = { odd: mk(parts[0]), even: mk(parts[1] || parts[0]) };
+    g[d][i] = { odd: mk(parts[0], d, i, 'o'), even: mk(parts[1] || parts[0], d, i, 'e') };
   }));
   return g;
 }
@@ -702,21 +704,23 @@ function defaultState() {
     kidName: '小朋友',
     pin: '2468',
     tasks: [],
+    tomb: {},
+    metaU: 0,
     templates: [
-      { id: uid('tp'), name: '语文预习', subject: '语文', keyword: '预习',
+      { id: 'tp-yuwen', name: '语文预习', subject: '语文', keyword: '预习',
         steps: ['朗读课文 3 遍', '圈出不认识的字', '给生字组词', '说说课文讲了什么'] },
-      { id: uid('tp'), name: '数学口算', subject: '数学', keyword: '口算',
+      { id: 'tp-kousuan', name: '数学口算', subject: '数学', keyword: '口算',
         steps: ['计时完成口算', '自己检查一遍', '订正错题'] },
-      { id: uid('tp'), name: '英语跟读', subject: '英语', keyword: '跟读',
+      { id: 'tp-yingyu', name: '英语跟读', subject: '英语', keyword: '跟读',
         steps: ['听录音 2 遍', '跟读 3 遍', '录一段发给家长'] }
     ],
     checkins: [],
     checkinLogs: {},
     checkinStepLogs: {},
     rewards: [
-      { id: uid('rw'), name: '看一集动画片', cost: 20 },
-      { id: uid('rw'), name: '周末去公园', cost: 60 },
-      { id: uid('rw'), name: '挑一本新书', cost: 120 }
+      { id: 'rw-1', name: '看一集动画片', cost: 20 },
+      { id: 'rw-2', name: '周末去公园', cost: 60 },
+      { id: 'rw-3', name: '挑一本新书', cost: 120 }
     ],
     redemptions: [],
     ledger: [],
@@ -771,6 +775,28 @@ function normalize(raw) {
   s.bagDone = (raw && raw.bagDone) || {};
   s.bagChecks = (raw && raw.bagChecks) || {};
   s.settings = Object.assign({ pinyin: true }, (raw && raw.settings) || {});
+  s.tomb = (raw && raw.tomb) || {};
+  const tombCut = Date.now() - 180 * 86400000;   /* 墓碑留半年，够跨设备对齐了 */
+  Object.keys(s.tomb).forEach(k => { if (+s.tomb[k] < tombCut) delete s.tomb[k]; });
+  s.metaU = +(raw && raw.metaU) || 0;
+  /* 进度值统一成 {v,ts}，旧数据（true / 时间戳）自动升级，多设备合并才有时间可比 */
+  ['checkinStepLogs', 'bagChecks'].forEach(k => {
+    const box = s[k] || {};
+    Object.keys(box).forEach(g => {
+      const inner = box[g] || {};
+      Object.keys(inner).forEach(x => {
+        const val = inner[x];
+        inner[x] = (val && typeof val === 'object' && 'v' in val)
+          ? { v: !!val.v, ts: +val.ts || 0 }
+          : { v: !!val, ts: typeof val === 'number' ? val : 0 };
+      });
+    });
+  });
+  Object.keys(s.bagDone || {}).forEach(d => { s.bagDone[d] = +s.bagDone[d] || 1; });
+  Object.keys(s.checkinLogs || {}).forEach(k => {
+    const r = s.checkinLogs[k];
+    if (r && typeof r === 'object') r.ts = +r.ts || 0;
+  });
   if (!s.pin) s.pin = '2468';
 
   s.tasks = s.tasks.map(t => {
@@ -780,8 +806,8 @@ function normalize(raw) {
     if (!t.type) t.type = (t.from === t.to) ? 'daily' : 'range';
     t.steps = (t.steps || []).map(st => (typeof st === 'string')
       ? { id: uid('st'), text: st, head: false, done: false, doneAt: null }
-      : { id: st.id || uid('st'), text: st.text || '', head: !!st.head, done: !!st.done, doneAt: st.doneAt || null });
-    if (!t.steps.some(st => !st.head)) t.steps.push({ id: uid('st'), text: '完成', head: false, done: false, doneAt: null });
+      : { id: st.id || uid('st'), text: st.text || '', head: !!st.head, done: !!st.done, doneAt: st.doneAt || null, dt: +st.dt || 0 });
+    if (!t.steps.some(st => !st.head)) t.steps.push({ id: uid('st'), text: '完成', head: false, done: false, doneAt: null, dt: 0 });
     t.target = Math.max(1, t.target || 1);
     t.mode = t.mode || (t.target > 1 ? 'count' : 'steps');
     t.logs = Array.isArray(t.logs) ? t.logs.filter((l, i, arr) => l && l.date && arr.findIndex(x => x && x.date === l.date) === i).map(l => ({ date: l.date, at: l.at || l.date })) : [];
@@ -790,8 +816,14 @@ function normalize(raw) {
     t.points = +t.points > 0 ? Math.round(+t.points) : autoPointsOfTask(t);
     t.penalized = !!t.penalized;
     t.pardoned = !!t.pardoned;
+    t.ft = (t.ft && typeof t.ft === 'object') ? t.ft : {};
+    t.logDel = (t.logDel && typeof t.logDel === 'object') ? t.logDel : {};
+    t.mediaDel = (t.mediaDel && typeof t.mediaDel === 'object') ? t.mediaDel : {};
     return t;
   });
+  s.templates = (s.templates || []).map(t => Object.assign({}, t, {
+    points: tplPoints(t)
+  }));
   s.checkins = s.checkins.map(c => {
     c.days = (Array.isArray(c.days) && c.days.length) ? c.days : [0,1,2,3,4,5,6];
     c.steps = (Array.isArray(c.steps) ? c.steps : []).filter(x => x && x.text).map(x => ({ id: x.id || uid('cst'), text: String(x.text) }));
@@ -841,9 +873,10 @@ async function boot() {
   syncRead();
   cleanupExpiredMedia();
   rebuildTaskPoints();
+  dedupeLedger();
   render(false);
-  await cloudBoot();
-  /* 不自动上传：只在明确点按钮时同步，避免覆盖家长刚更新的云端数据 */
+  /* 自动、静默、绝不互相覆盖的同步：孩子完全不用管 */
+  if (ghReady()) queueSync(1200);
 }
 
 /* ---------- 提示 ---------- */
@@ -922,11 +955,26 @@ function recalcTaskPoints(t) {
     if (e) { e.delta = val; return; }
     S.ledger.unshift({ id: uid('ld'), at: new Date().toISOString(), delta: val, reason: '完成《' + t.title + '》一项', kind: 'task', ref: x.ref });
   });
+  dedupeLedger();
   t.awarded = isDone(t);
   if (t.awarded) t.completedAt = t.completedAt || new Date().toISOString();
   else t.completedAt = null;
 }
 function checkAward(t) { recalcTaskPoints(t); }
+
+/* 同一条记录（kind+ref）只保留最新一条，防止任何路径重复计分 */
+function dedupeLedger() {
+  const seen = {};
+  let removed = 0;
+  S.ledger = S.ledger.filter(e => {
+    if (!e || !e.ref) return true;
+    const k = e.kind + '|' + e.ref;
+    if (seen[k]) { removed++; return false; }
+    seen[k] = 1;
+    return true;
+  });
+  return removed;
+}
 /* 启动时把旧版“整单加分”的记录换算成分项记录 */
 function rebuildTaskPoints() {
   S.ledger = S.ledger.filter(e => !(e.kind === 'task' && String(e.ref).indexOf('tp:') !== 0));
@@ -970,7 +1018,8 @@ function checkinsOn(dateStr) {
 function ckKey(c, dateStr) { return c.id + '|' + dateStr; }
 function ckStepDone(c, dateStr, sid) {
   const box = S.checkinStepLogs[ckKey(c, dateStr)];
-  return !!(box && box[sid]);
+  const x = box && box[sid];
+  return !!(x && (typeof x === 'object' ? x.v : x));
 }
 function ckDone(c, dateStr) {
   const steps = c.steps || [];
@@ -1010,12 +1059,11 @@ function ckSync(c, dateStr) {
     if (!on && has) S.ledger = S.ledger.filter(x => !(x.kind === 'checkin' && x.ref === pre));
   }
   const done = ckDone(c, dateStr);
-  if (done) {
-    S.checkinLogs[k] = { done: true, at: (S.checkinLogs[k] || {}).at || new Date().toISOString() };
-    if (added) toast('打卡完成 +' + added);
-  } else {
-    delete S.checkinLogs[k];
-  }
+  const prev = S.checkinLogs[k] || {};
+  S.checkinLogs[k] = done
+    ? { done: true, at: prev.at || new Date().toISOString(), ts: prev.ts || Date.now() }
+    : { done: false, at: null, ts: prev.ts || 0 };
+  if (done && added) toast('打卡完成 +' + added);
 }
 function ckStreak(c) {
   let n = 0, d = TODAY();
@@ -1132,19 +1180,244 @@ function emptyBox(a, b) {
 /* =========================================================
    今日
    ========================================================= */
-function syncBar() {
+
+/* ---------- 多设备合并 ----------
+   家长手机改「结构」，孩子设备勾「进度」，两边各自本地改完再合并：
+   · 记录级：按记录时间戳 u 取新的（谁最后改的听谁的）
+   · 进度级：步骤勾选 / 打卡 / 书包 / 次数日志按各自时间戳逐条取新的，勾和取消都能生效
+   · 删除：用墓碑时间戳，晚于记录的改动才真删
+   · 积分流水：两边并起来后重算，不会重复也不会丢
+   合并结果两边一致，所以不需要「选一份」，也不会互相覆盖。 */
+function pv(x) {
+  if (x && typeof x === 'object' && 'v' in x) return { v: !!x.v, ts: +x.ts || 0 };
+  if (typeof x === 'number') return { v: x > 0, ts: x };
+  return { v: !!x, ts: 0 };
+}
+function mergeProgFlat(a, b) {
+  const out = {};
+  const keys = Object.keys(a || {}).concat(Object.keys(b || {}));
+  keys.forEach(k => {
+    const A = pv(a && a[k]), B = pv(b && b[k]);
+    out[k] = A.ts >= B.ts ? A : B;
+  });
+  return out;
+}
+function mergeProgNested(a, b) {
+  const out = {};
+  const groups = Object.keys(a || {}).concat(Object.keys(b || {}));
+  groups.forEach(g => {
+    const A = (a && a[g]) || {}, B = (b && b[g]) || {};
+    const box = {};
+    Object.keys(A).concat(Object.keys(B)).forEach(sid => {
+      const X = pv(A[sid]), Y = pv(B[sid]);
+      box[sid] = X.ts >= Y.ts ? X : Y;
+    });
+    out[g] = box;
+  });
+  return out;
+}
+function mediaKey(kind, o) { return kind + '|' + (o && (o.id || o.url || o.src || o)); }
+function unionMedia(kind, x, y, del) {
+  const seen = {}, out = [];
+  [].concat(x || [], y || []).forEach(o => {
+    const k = mediaKey(kind, o);
+    if (seen[k] || (del && del[k])) return;
+    seen[k] = 1; out.push(o);
+  });
+  return out;
+}
+function unionById(x, y) {
+  const out = [], seen = {};
+  (x || []).concat(y || []).forEach(o => {
+    if (!o) return;
+    const k = o.id || o.url || o.src || JSON.stringify(o);
+    if (seen[k]) return;
+    seen[k] = 1; out.push(o);
+  });
+  return out;
+}
+/* 同一份作业：结构听新的，进度逐条合并（勾选/取消都按各自时间戳） */
+function mergeTaskRec(a, b) {
+  const newer = (+a.u || 0) >= (+b.u || 0) ? a : b;
+  const older = newer === a ? b : a;
+  const m = JSON.parse(JSON.stringify(newer));
+  const fa = a.ft || {}, fb = b.ft || {};
+  m.ft = {};
+  FT_FIELDS.forEach(f => {
+    const ta = +fa[f] || 0, tb = +fb[f] || 0;
+    m.ft[f] = Math.max(ta, tb);
+    if (tb > ta) m[f] = b[f];
+    else if (ta > tb) m[f] = a[f];
+  });
+  const old = {};
+  (older.steps || []).forEach(x => { if (x && x.id) old[x.id] = x; });
+  const mine = {};
+  (newer.steps || []).forEach(x => { if (x && x.id) mine[x.id] = 1; });
+  m.steps = (newer.steps || []).map(x => {
+    const o = old[x.id];
+    if (!o) return x;
+    return (+o.dt || 0) > (+x.dt || 0)
+      ? Object.assign({}, x, { done: !!o.done, doneAt: o.doneAt || null, dt: +o.dt || 0 })
+      : x;
+  });
+  (older.steps || []).forEach(x => { if (x && x.id && !mine[x.id]) m.steps.push(x); });
+  const logs = {};
+  (older.logs || []).concat(newer.logs || []).forEach(l => { if (l && l.date) logs[l.date] = l; });
+  const del = {};
+  [older.logDel || {}, newer.logDel || {}].forEach(o => Object.keys(o).forEach(k => { del[k] = Math.max(+del[k] || 0, +o[k] || 0); }));
+  m.logs = Object.keys(logs).sort().filter(d => (del[d] || 0) <= (+logs[d].ts || 0)).map(d => logs[d]);
+  m.logDel = del;
+  const mdel = {};
+  [older.mediaDel || {}, newer.mediaDel || {}].forEach(o => Object.keys(o).forEach(k => { mdel[k] = Math.max(+mdel[k] || 0, +o[k] || 0); }));
+  m.mediaDel = mdel;
+  m.images = unionMedia('images', older.images, newer.images, mdel);
+  m.photos = unionMedia('photos', older.photos, newer.photos, mdel);
+  m.u = Math.max(+a.u || 0, +b.u || 0);
+  return m;
+}
+function mergeStates(A, B) {
+  const L = normalize(A), R = normalize(B);
+  const tm = {};
+  [L.tomb || {}, R.tomb || {}].forEach(o => Object.keys(o).forEach(k => { tm[k] = Math.max(+tm[k] || 0, +o[k] || 0); }));
+  const pick = {};
+  ['tasks', 'templates', 'checkins', 'rewards'].forEach(k => {
+    const kind = REC_KINDS[k];
+    const map = {};
+    (L[k] || []).concat(R[k] || []).forEach(r => {
+      if (!r || !r.id) return;
+      const cur = map[r.id];
+      if (!cur) { map[r.id] = r; return; }
+      map[r.id] = (kind === 'task') ? mergeTaskRec(cur, r) : ((+cur.u || 0) >= (+r.u || 0) ? cur : r);
+    });
+    /* 删除优先：id 是一次性的，留过墓碑就不再复活（清墓碑只按时间老化） */
+    Object.keys(map).forEach(id => { if (tm[kind + ':' + id] !== undefined) delete map[id]; });
+    pick[k] = Object.keys(map).map(id => map[id]);
+  });
+  /* 流水：两边并起来，按 id 去重，随后由重算统一校准 */
+  const led = {}, red = {};
+  (L.ledger || []).concat(R.ledger || []).forEach(e => { if (e && (e.id || e.ref)) led[e.id || (e.kind + '|' + e.ref)] = e; });
+  (L.redemptions || []).concat(R.redemptions || []).forEach(r => { if (r && r.id) red[r.id] = r; });
+  const metaNewer = (+L.metaU || 0) >= (+R.metaU || 0) ? L : R;
+  const bagDone = {};
+  [L.bagDone || {}, R.bagDone || {}].forEach(o => Object.keys(o).forEach(d => { bagDone[d] = Math.max(+bagDone[d] || 0, +o[d] || 0); }));
+  const out = {
+    v: 3,
+    kidName: metaNewer.kidName,
+    pin: metaNewer.pin,
+    settings: metaNewer.settings,
+    timetable: metaNewer.timetable,
+    metaU: Math.max(+L.metaU || 0, +R.metaU || 0),
+    tasks: pick.tasks, templates: pick.templates, checkins: pick.checkins, rewards: pick.rewards,
+    ledger: Object.keys(led).map(k => led[k]),
+    redemptions: Object.keys(red).map(k => red[k]),
+    checkinLogs: mergeProgFlat(L.checkinLogs, R.checkinLogs),
+    checkinStepLogs: mergeProgNested(L.checkinStepLogs, R.checkinStepLogs),
+    bagChecks: mergeProgNested(L.bagChecks, R.bagChecks),
+    bagDone: bagDone,
+    tomb: tm
+  };
+  return out;
+}
+/* 合并后把打卡/书包的 {v,ts} 存回原格式，并把积分校准一遍 */
+function settleMerged(d) {
+  const S2 = normalize(d);
+  Object.keys(S2.checkinLogs || {}).forEach(k => {
+    const r = S2.checkinLogs[k] || {};
+    const v = pv(r);
+    S2.checkinLogs[k] = v.v
+      ? { done: true, at: r.at || new Date(v.ts || Date.now()).toISOString(), ts: v.ts }
+      : { done: false, at: null, ts: v.ts };
+  });
+  const flatten = (obj) => {
+    Object.keys(obj || {}).forEach(g => Object.keys(obj[g] || {}).forEach(sid => { obj[g][sid] = pv(obj[g][sid]).v; }));
+  };
+  /* 内部先保持 {v,ts} 参与下次合并；渲染读取已兼容 */
+  const keep = JSON.parse(JSON.stringify(S2));
+  return keep;
+}
+
+/* 家长页里的同步面板（今日页没有任何同步按钮，孩子看不到） */
+function syncPanel() {
   if (!ghReady()) return '';
-  const newer = sync.remoteAt > (sync.syncedAt || 0);
-  const local = new Date().toLocaleString('zh-CN');
   const fmt = x => x ? new Date(x).toLocaleString('zh-CN') : '从未';
-  const state = newer ? '云端有更新' : (sync.dirty ? '本机有修改待上传' : '本机与云端一致');
-  return '<div class="card syncbar">' +
-    '<div class="sb-title">☁ 云端备份 · <span class="' + (newer ? 'sb-warn' : 'sb-ok') + '">' + state + '</span></div>' +
-    '<div class="sb-hint">本机上次上传 ' + fmt(sync.syncedAt) + '；云端版本 ' + fmt(sync.remoteAt) + '。不会自动同步，需自己点按钮。</div>' +
-    '<div class="btn-row" style="margin-top:8px">' +
-      '<button class="btn small primary" data-a="cloud-upload">⬆ 上传本机</button>' +
-      '<button class="btn small" data-a="cloud-download">⬇ 下载云端</button>' +
-    '</div></div>';
+  let state, cls;
+  if (sync.busy) { state = '正在同步…'; cls = 'sb-warn'; }
+  else if (sync.error) { state = '同步失败：' + sync.error; cls = 'sb-warn'; }
+  else if (!sync.syncedAt) { state = '还没同步过，点一下就好'; cls = 'sb-warn'; }
+  else { state = '已自动同步（多设备合并，不会互相覆盖）'; cls = 'sb-ok'; }
+  return '<div class="card syncbar" id="syncPanel">' +
+    '<div class="sb-title">☁ 云端备份 · <span class="' + cls + '">' + state + '</span></div>' +
+    '<div class="sb-hint">本机上次同步 ' + fmt(sync.syncedAt) + ' · 云端版本 ' + fmt(sync.remoteAt) + '</div>' +
+    '<div class="sb-hint">孩子和家长用不同设备也不用管：打开页面、回到前台、保存后都会自动合并，各改各的都不会被对方冲掉。</div>' +
+    '<div class="btn-row"><button class="btn small" data-a="cloud-sync">立即同步</button></div>' +
+    '</div>';
+}
+function refreshSyncUI() {
+  const el = $('#syncPanel');
+  if (el) { const tmp = document.createElement('div'); tmp.innerHTML = syncPanel(); if (tmp.firstChild) el.replaceWith(tmp.firstChild); }
+  const st = $('#ghStatus');
+  if (st) st.textContent = ghStatusText();
+  cloudChip();
+}
+
+let syncTimer = null, silentBusy = false;
+function queueSync(ms) {
+  if (!ghReady()) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(function () { silentSync(); }, ms || 2500);
+}
+
+/* 真正的同步：拉下来 → 合并 → 有变化就写回本地并推上去 */
+async function syncMergeOnce() {
+  if (!ghReady()) return false;
+  if (sync.busy || silentBusy) return false;
+  if (navigator.onLine === false) return false;
+  const m = $('#modal');
+  if (m && m.classList.contains('on')) { queueSync(9000); return false; }  /* 正在编辑，别动页面 */
+  silentBusy = true; sync.busy = true; sync.error = '';
+  try {
+    const remote = await ghPull();
+    if (!remote) {
+      if (hasLocalData()) { await pushSync(true, true); }
+      return true;
+    }
+    const merged = settleMerged(mergeStates(S, remote.data));
+    const mergedStr = JSON.stringify(merged);
+    const remoteStr = JSON.stringify(normalize(remote.data));
+    const localStr = JSON.stringify(S);
+    if (mergedStr !== localStr) {
+      S = merged;
+      savedAt = Math.max(savedAt || 0, remote.savedAt || 0);
+      persistLocal();
+      snapshotNow();
+      rebuildTaskPoints();
+      dedupeLedger();
+      cleanupExpiredMedia();
+      render(true);
+    }
+    if (mergedStr !== remoteStr) {
+      await pushSync(true, true);
+    } else {
+      sync.remoteAt = remote.savedAt || 0;
+      sync.syncedAt = sync.syncedAt || Date.now();
+      sync.dirty = false;
+      syncWrite();
+    }
+    return true;
+  } catch (e) {
+    sync.error = e.message || '读取失败';
+    return false;
+  } finally {
+    silentBusy = false; sync.busy = false; refreshSyncUI();
+  }
+}
+async function silentSync() { return syncMergeOnce(); }
+
+/* 手动「立即同步」（家长页），失败时给提示 */
+async function syncNow() {
+  if (!ghReady()) { toast('先在下面填好仓库和令牌'); return; }
+  const ok = await syncMergeOnce();
+  toast(ok ? '已同步' : ('同步失败：' + (sync.error || '请稍后再试')));
 }
 
 function viewToday() {
@@ -1169,8 +1442,6 @@ function viewToday() {
     '<div class="bar"><i style="width:' + pct + '%"></i></div>' +
     '<div class="ov-num">' + (mustItems ? '必做完成 ' + mustDone + ' / ' + mustItems + ' 项 · ' + pct + '%' : '家长可去「导入作业」') + '</div>' +
     '</div><div class="ov-side"><b>' + (period.length + weekly.length) + '</b><span>项期限 / 每周</span></div></div>';
-
-  h += syncBar();
 
   h += secTitle('今日必做 · 今天要完成', cks.length ? cks.length + ' 项打卡' : '');
   const todayList = daily.concat(doneToday).sort((a, b) => (isDone(a) - isDone(b)));
@@ -1535,7 +1806,8 @@ function viewBag() {
 
   const subs = daySubjects(targetDate);
   const checks = S.bagChecks[targetDate] || {};
-  const allChecked = subs.length > 0 && subs.every(s => checks[s.id]);
+  const bagOn = sid => { const x = checks[sid]; return !!(x && (typeof x === 'object' ? x.v : x)); };
+  const allChecked = subs.length > 0 && subs.every(s => bagOn(s.id));
   const isTonight = targetDate === tonight;
 
   let h = '<div class="sec-title"><h3>收拾书包</h3><span>' + (tonight ? '今晚要收拾' : '周五周六不收拾') + '</span></div>';
@@ -1547,13 +1819,13 @@ function viewBag() {
     '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap">' +
     '<b style="font-size:17px">' + zh(WD_FULL[wdOf(targetDate)] + '要带的书') + '</b>' +
     '<span class="muted" style="font-size:12.5px">' + parityName(parityOf(targetDate)) +
-      ' · ' + subs.filter(s => checks[s.id]).length + '/' + subs.length + ' 已装好</span></div>';
+      ' · ' + subs.filter(s => bagOn(s.id)).length + '/' + subs.length + ' 已装好</span></div>';
 
   if (!subs.length) {
     h += '<div class="muted" style="font-size:14px;margin-top:12px">这天课表是空的。家长可以在「课表」里填上课程。</div>';
   } else {
     h += subs.map(s =>
-      '<div class="bag-item' + (checks[s.id] ? ' on' : '') + '" data-a="bag-check" data-day="' + targetDate + '" data-sid="' + s.id + '">' +
+      '<div class="bag-item' + (bagOn(s.id) ? ' on' : '') + '" data-a="bag-check" data-day="' + targetDate + '" data-sid="' + s.id + '">' +
       '<span class="box">✓</span><span class="bag-name" style="color:' + subjColor(s.name)[0] + '">' + zh(s.name) +
       (s.note ? ' <span class="muted" style="font-size:12.5px">· ' + esc(s.note) + '</span>' : '') + '</span>' +
       '<span class="per">第' + s.period + '节</span></div>'
@@ -1657,7 +1929,7 @@ function viewParent() {
 
   /* ② 模板 */
   let tplList = S.templates.length ? '<div class="lst">' + S.templates.map(t =>
-    '<div class="li"><span class="g">' + esc(t.name) + '<span class="s">' + esc(t.subject) + ' · 关键词「' + esc(t.keyword || t.name) + '」 · ' + t.steps.filter(x => !String(x).startsWith('#')).length + ' 步 · ' + (t.points || 5 * t.steps.filter(x => !String(x).startsWith('#')).length) + ' 分</span></span>' +
+    '<div class="li"><span class="g">' + esc(t.name) + '<span class="s">' + esc(t.subject) + ' · 关键词「' + esc(t.keyword || t.name) + '」 · ' + t.steps.filter(x => !String(x).startsWith('#')).length + ' 步 · ' + tplPoints(t) + ' 分</span></span>' +
     '<button class="btn small" data-a="tpl-edit" data-id="' + t.id + '">编辑</button>' +
     '<button class="btn small danger" data-a="tpl-del" data-id="' + t.id + '">删除</button></div>'
   ).join('') + '</div>' : '<div class="muted" style="font-size:14px">还没有模板</div>';
@@ -1773,14 +2045,13 @@ function viewParent() {
   h += pcard('⑨', '管理与同步', cfg ? '云端已启用' : '',
     '<div class="hint">云端备份和家长设置都在这里。数据同时写入浏览器存储（localStorage + IndexedDB）；清缓存前建议配好云端或导出备份。</div>' +
     '<div class="sub-h">云端同步（GitHub）</div>' +
-    '<div class="muted" style="font-size:12.5px;margin:2px 0 10px">数据提交到你自己的仓库（建议私有）。令牌只存在本机浏览器，不会写进页面和导出备份。<b>不会自动上传</b>：日常在「今日」页点「⬆ 上传本机」或「⬇ 下载云端」，避免多台设备互相覆盖。</div>' +
+    '<div class="muted" style="font-size:12.5px;margin:2px 0 10px">数据提交到你自己的仓库（建议私有）。令牌只存在本机浏览器，不会写进页面和导出备份。<b>全自动合并同步</b>：家长手机改作业、孩子平板勾作业，各自都是本地的改动，同步时按项目合并——谁改的听谁的，两边都不会被对方冲掉。孩子那边没有任何同步按钮。</div>' +
+    syncPanel() +
     '<div class="field"><label>仓库（账号/仓库名）</label><input id="ghRepo" value="' + esc(cfgRepo) + '" placeholder="例如 yourname/homework-data" autocomplete="off"></div>' +
     '<div class="rowline"><div class="field flex1"><label>文件路径</label><input id="ghPath" value="' + esc(cfgPath) + '"></div>' +
     '<div class="field" style="width:110px"><label>分支</label><input id="ghBranch" value="' + esc(cfgBranch) + '"></div></div>' +
     '<div class="field"><label>访问令牌（需 Contents 读写权限）</label><input id="ghToken" type="password" value="' + esc(cfg ? cfg.token : '') + '" placeholder="github_pat_…" autocomplete="off"></div>' +
     '<div class="btn-row"><button class="btn primary" data-a="gh-save">保存并测试</button>' +
-    '<button class="btn" data-a="gh-push">立即上传</button>' +
-    '<button class="btn" data-a="gh-pull">从云端恢复</button>' +
     '<button class="btn ghost" data-a="gh-off">停用</button></div>' +
     '<div id="ghStatus" class="muted" style="font-size:13px;margin-top:10px;line-height:1.8">' + esc(ghStatusText()) + '</div>' +
     '<div class="muted" style="font-size:12.5px;margin-top:8px">令牌创建：GitHub → Settings → Developer settings → Fine-grained tokens → 只勾这个仓库，权限选 Contents: Read and write。</div>' +
@@ -1807,9 +2078,10 @@ function draftsHtml() {
   let h = '<div class="sec-title" style="margin-top:18px"><h3>解析结果 · ' + importDrafts.length + ' 个科目</h3><span>确认后保存</span></div>';
   importDrafts.forEach((d, i) => {
     const tpl = d.templateId ? S.templates.find(t => t.id === d.templateId) : null;
-    let opts = '<option value="">不套用模板</option>' + S.templates.map(t =>
-      '<option value="' + t.id + '"' + (t.id === d.templateId ? ' selected' : '') + '>' + esc(t.name) + '</option>'
-    ).join('');
+    let opts = '<div class="tplpick">' +
+      '<button type="button" class="tplopt' + (d.templateId ? '' : ' on') + '" data-a="draft-tpl" data-i="' + i + '" data-id=""><b>不套用</b><small>自己写步骤</small></button>' +
+      S.templates.map(t => '<button type="button" class="tplopt' + (t.id === d.templateId ? ' on' : '') + '" data-a="draft-tpl" data-i="' + i + '" data-id="' + t.id + '"><b>' + esc(t.name) + '</b><small>' + esc(t.subject) + ' · ' + (t.steps || []).filter(x => !String(x).startsWith('#')).length + ' 步 · ' + tplPoints(t) + ' 分</small></button>').join('') +
+      '</div>';
     h += '<div class="draft">' +
       '<div class="hd">' +
         '<input data-d="subject" data-i="' + i + '" value="' + esc(d.subject) + '" style="width:92px">' +
@@ -1821,7 +2093,7 @@ function draftsHtml() {
         '<input type="date" data-d="to" data-i="' + i + '" value="' + d.to + '" style="flex:1" title="截止日期">' +
         '<input type="number" data-d="target" data-i="' + i + '" value="' + (d.target || 1) + '" min="1" style="width:78px" title="完成次数">' +
       '</div>' +
-      '<div class="hd" style="margin-bottom:6px"><select data-d="tpl" data-i="' + i + '" style="flex:1">' + opts + '</select></div>' +
+      '<div style="margin-bottom:6px">' + opts + '</div>' +
       (tpl ? '<div class="tplhint">已套用模板「' + esc(tpl.name) + '」，步骤不用改</div>' : '') +
       '<textarea data-d="steps" data-i="' + i + '" rows="' + Math.min(7, Math.max(2, d.steps.length)) + '" placeholder="每行一个步骤；以 # 开头的是分组标题（不勾选、不编号）">' + esc(d.steps.join('\n')) + '</textarea>' +
       '<textarea data-d="note" data-i="' + i + '" rows="2" placeholder="备注（可不填）" style="margin-top:8px">' + esc(d.note || '') + '</textarea>' +
@@ -1874,6 +2146,15 @@ function matchTemplate(subject, title) {
   // 「口算本第32页 第1-5题」这类是具体任务，不套用通用步骤模板
   if (/(第\s*\d+\s*页|\d+\s*题|P\.?\s*\d+)/.test(title)) return null;
   return S.templates.find(t => t.subject === subject && t.keyword && title.indexOf(t.keyword) === 0) || null;
+}
+
+/* 模板总分：存过的优先，旧模板没存过就按每步 5 分 */
+function tplPoints(t) {
+  if (!t) return 5;
+  const v = Math.round(+t.points || 0);
+  if (v > 0) return v;
+  const n = Math.max(1, (t.steps || []).filter(x => !String(x).startsWith('#')).length);
+  return 5 * n;
 }
 
 /* 积分一律自动算：每项/每次 5 分；次数任务按次数算 */
@@ -2093,7 +2374,7 @@ function parseHomework(raw) {
     let points = autoPointsOf(steps, 1);
     if (single && tplId) {
       const tpl = S.templates.find(x => x.id === tplId);
-      if (tpl && tpl.points) points = tpl.points;
+      if (tpl) points = tplPoints(tpl);
     }
     drafts.push({
       subject: sub, title: title, steps: steps, note: '',
@@ -2121,15 +2402,15 @@ function bind() {
     const i = +el.dataset.i, k = el.dataset.d;
     el.addEventListener('input', () => {
       if (!importDrafts || !importDrafts[i]) return;
-      if (k === 'steps') { importDrafts[i].steps = el.value.split('\n').map(s => s.trim()).filter(Boolean); importDrafts[i].templateId = ''; importDrafts[i].points = autoPointsOf(importDrafts[i].steps, importDrafts[i].target); }
-      else if (k === 'target') { importDrafts[i].target = Math.max(1, +el.value || 1); importDrafts[i].points = autoPointsOf(importDrafts[i].steps, importDrafts[i].target); }
-      else if (k === 'note') importDrafts[i].note = el.value;
-      else if (k === 'tpl') {
-        const tpl = S.templates.find(t => t.id === el.value);
-        importDrafts[i].templateId = tpl ? tpl.id : '';
-        if (tpl) { importDrafts[i].steps = tpl.steps.slice(); importDrafts[i].points = tpl.points || autoPointsOf(importDrafts[i].steps, 1); }
-        render();
+      if (k === 'steps') {
+        importDrafts[i].steps = el.value.split('\n').map(s => s.trim()).filter(Boolean);
+        importDrafts[i].templateId = '';
+        importDrafts[i].points = autoPointsOf(importDrafts[i].steps, importDrafts[i].target);
+      } else if (k === 'target') {
+        importDrafts[i].target = Math.max(1, +el.value || 1);
+        if (!importDrafts[i].templateId) importDrafts[i].points = autoPointsOf(importDrafts[i].steps, importDrafts[i].target);
       }
+      else if (k === 'note') importDrafts[i].note = el.value;
       else importDrafts[i][k] = el.value;
     });
   });
@@ -2262,6 +2543,7 @@ document.addEventListener('click', e => {
       if (!s) break;
       s.done = !s.done;
       s.doneAt = s.done ? new Date().toISOString() : null;
+      s.dt = Date.now();
       checkAward(t);
       save(); render(true);
       if (isDone(t)) toast('这项完成啦 +' + (t.points || 5));
@@ -2274,7 +2556,7 @@ document.addEventListener('click', e => {
       const p0 = progress(t);
       if (p0.done >= p0.total) { toast(t.type === 'weekly' ? '本周已经完成啦' : '这项已经完成啦'); break; }
       if (t.logs.some(l => l.date === TODAY())) { toast('今天已经记过一次了，明天再来'); break; }
-      t.logs.push({ date: TODAY(), at: new Date().toISOString() });
+      t.logs.push({ date: TODAY(), at: new Date().toISOString(), ts: Date.now() });
       checkAward(t);
       save(); render(true);
       if (isDone(t)) {
@@ -2285,12 +2567,17 @@ document.addEventListener('click', e => {
     case 'count-undo': {
       const t = S.tasks.find(x => x.id === id);
       if (!t || isExpired(t) || !(t.logs || []).length) break;
+      let removed = null;
       if (t.type === 'weekly') {
         const logs = weeklyLogs(t);
         if (!logs.length) break;
-        const last = logs[logs.length - 1];
-        t.logs = t.logs.filter(l => l !== last);
-      } else t.logs.pop();
+        removed = logs[logs.length - 1];
+      } else removed = t.logs[t.logs.length - 1];
+      if (removed) {
+        t.logs = t.logs.filter(l => l !== removed);
+        t.logDel = t.logDel || {};
+        t.logDel[removed.date] = Date.now();
+      }
       checkAward(t);
       save(); render(true); break;
     }
@@ -2300,16 +2587,17 @@ document.addEventListener('click', e => {
       if (!c) break;
       const k = ckKey(c, TODAY());
       if (ckDone(c, TODAY())) {
-        delete S.checkinLogs[k];
-        delete S.checkinStepLogs[k];
+        S.checkinLogs[k] = { done: false, at: null, ts: Date.now() };
+        Object.keys(S.checkinStepLogs[k] || {}).forEach(sid => { S.checkinStepLogs[k][sid] = { v: false, ts: Date.now() }; });
         S.ledger = S.ledger.filter(x => !(x.kind === 'checkin' && String(x.ref).indexOf('ck:' + k) === 0));
         save(); render(true); break;
       }
       if ((c.steps || []).length) {
         const box = S.checkinStepLogs[k] || (S.checkinStepLogs[k] = {});
-        c.steps.forEach(x => { box[x.id] = true; });
+        const now = Date.now();
+        c.steps.forEach(x => { box[x.id] = { v: true, ts: now }; });
       } else {
-        S.checkinLogs[k] = { done: true, at: new Date().toISOString() };
+        S.checkinLogs[k] = { done: true, at: new Date().toISOString(), ts: Date.now() };
       }
       ckSync(c, TODAY());
       save(); render(true); break;
@@ -2320,7 +2608,8 @@ document.addEventListener('click', e => {
       const k = ckKey(c, TODAY());
       const box = S.checkinStepLogs[k] || (S.checkinStepLogs[k] = {});
       const sid = el.dataset.sid;
-      box[sid] = !box[sid];
+      const cur = box[sid] && (typeof box[sid] === 'object' ? box[sid].v : box[sid]);
+      box[sid] = { v: !cur, ts: Date.now() };
       ckSync(c, TODAY());
       save(); render(true); break;
     }
@@ -2329,13 +2618,15 @@ document.addEventListener('click', e => {
     case 'bag-check': {
       const key = el.dataset.day, sid = el.dataset.sid;
       S.bagChecks[key] = S.bagChecks[key] || {};
-      S.bagChecks[key][sid] = !S.bagChecks[key][sid];
+      const cur = S.bagChecks[key][sid];
+      const on = !(cur && (typeof cur === 'object' ? cur.v : cur));
+      S.bagChecks[key][sid] = { v: on, ts: Date.now() };
       save(); render(true); break;
     }
     case 'bag-finish': {
       const d = el.dataset.day;
       if (S.bagDone[d]) break;
-      S.bagDone[d] = true;
+      S.bagDone[d] = Date.now();
       addLedger(5, '按课表收拾书包', 'bag', d);
       save(); render(true); toast('书包收拾完成 +5');
       break;
@@ -2365,6 +2656,8 @@ document.addEventListener('click', e => {
     case 'photo-del': {
       const t = S.tasks.find(x => x.id === id);
       if (t && t[el.dataset.kind]) {
+        const victim = t[el.dataset.kind][+el.dataset.i];
+        if (victim) { t.mediaDel = t.mediaDel || {}; t.mediaDel[mediaKey(el.dataset.kind, victim)] = Date.now(); }
         t[el.dataset.kind].splice(+el.dataset.i, 1);
         save(); closeModal(); render();
       }
@@ -2404,6 +2697,21 @@ document.addEventListener('click', e => {
     }
     case 'draft-del': importDrafts.splice(+el.dataset.i, 1); render(); break;
     case 'draft-clear': importDrafts = null; render(); break;
+    case 'draft-tpl': {
+      const i = +el.dataset.i;
+      if (!importDrafts || !importDrafts[i]) break;
+      const tid = el.dataset.id || '';
+      importDrafts[i].templateId = tid;
+      const tpl = S.templates.find(t => t.id === tid);
+      if (tpl) {
+        importDrafts[i].steps = tpl.steps.slice();
+        importDrafts[i].points = tplPoints(tpl);
+      } else {
+        importDrafts[i].points = autoPointsOf(importDrafts[i].steps, importDrafts[i].target);
+      }
+      render(true);
+      break;
+    }
     case 'draft-save': saveDrafts(); break;
 
     case 'tpl-new': openTplEdit(null); break;
@@ -2411,7 +2719,7 @@ document.addEventListener('click', e => {
     case 'tpl-save': saveTplEdit(); break;
     case 'tpl-del': {
       if (confirm('删除这个模板？已导入的作业不受影响。')) {
-        S.templates = S.templates.filter(x => x.id !== id);
+        S.templates = S.templates.filter(x => x.id !== id); markDeleted('tpl', id);
         save(); render();
       }
       break;
@@ -2425,7 +2733,7 @@ document.addEventListener('click', e => {
       break;
     }
     case 'ck-del': {
-      if (confirm('删除这个打卡任务？')) { S.checkins = S.checkins.filter(x => x.id !== id); save(); render(); }
+      if (confirm('删除这个打卡任务？')) { S.checkins = S.checkins.filter(x => x.id !== id); markDeleted('ck', id); save(); render(); }
       break;
     }
 
@@ -2439,7 +2747,7 @@ document.addEventListener('click', e => {
           const i = S.ledger.findIndex(x => x.kind === 'task' && x.ref === t.id);
           if (i > -1) S.ledger.splice(i, 1);
         }
-        S.tasks = S.tasks.filter(x => x.id !== id);
+        S.tasks = S.tasks.filter(x => x.id !== id); markDeleted('task', id);
         save(); render();
       }
       break;
@@ -2461,7 +2769,7 @@ document.addEventListener('click', e => {
       const st = $('#etSteps'), sb = $('#etSubj');
       if (t) {
         if (st) st.value = (t.steps || []).map(x => String(x)).join('\n');
-        taskDraft.points = t.points || null;
+        taskDraft.points = tplPoints(t);
         if (sb && !sb.value) sb.value = t.subject;
       } else if (st) { st.value = ''; taskDraft.points = null; }
       syncTaskPointsHint();
@@ -2494,7 +2802,7 @@ document.addEventListener('click', e => {
 
     case 'rw-add': addReward(); break;
     case 'rw-del': {
-      if (confirm('删除这个奖品？')) { S.rewards = S.rewards.filter(x => x.id !== id); save(); render(); }
+      if (confirm('删除这个奖品？')) { S.rewards = S.rewards.filter(x => x.id !== id); markDeleted('rw', id); save(); render(); }
       break;
     }
     case 'rd-ok': {
@@ -2523,24 +2831,11 @@ document.addEventListener('click', e => {
       save(); render(true); toast('已忽略这项逾期');
       break;
     }
-    case 'cloud-upload': {
-      if (!ghReady()) { toast('先在家长 → 管理与同步里配置云端'); break; }
-      if (sync.remoteAt > (sync.syncedAt || 0) && !confirm('云端版本比本机上次上传的更新，上传会用本机覆盖云端，确定？')) break;
-      pushSync(true).then(() => render(true));
-      break;
-    }
-    case 'cloud-download': {
-      if (!ghReady()) { toast('先在家长 → 管理与同步里配置云端'); break; }
-      if (sync.dirty && !confirm('本机有还没上传的修改，下载会用云端覆盖本机，确定？')) break;
-      pullSync(true).then(() => render(true));
-      break;
-    }
+    case 'cloud-sync': syncNow(); break;
     case 'penalty': openPenalty(id); break;
     case 'save-penalty': savePenalty(); break;
 
     case 'gh-save': saveGhCfg(); break;
-    case 'gh-push': pushSync(true).then(function (ok) { if (ok) ghStatus('本机数据已上传'); }); break;
-    case 'gh-pull': pullSync(true); break;
     case 'gh-off': {
       if (!confirm('停用云端同步？本机数据不受影响，只是不再自动上传。')) break;
       ghCfgSet(null); sync.dirty = false; sync.syncedAt = 0; sync.remoteAt = 0; syncWrite();
@@ -2600,7 +2895,7 @@ function saveDrafts() {
         : { id: uid('st'), text: s, head: false, done: false, doneAt: null }),
       note: d.note || '',
       images: (d.images || []).slice(), photos: [],
-      points: autoPointsOf(steps, d.target || 1),
+      points: Math.round(+d.points || 0) > 0 ? Math.round(+d.points) : autoPointsOf(steps, d.target || 1),
       templateId: d.templateId || '',
       awarded: false, penalized: false,
       createdAt: new Date().toISOString()
@@ -2756,7 +3051,7 @@ function openTplEdit(id) {
     '<div class="rowline"><div class="field flex1"><label>模板名称</label><input id="tpName" value="' + esc(tplDraft.name) + '" placeholder="如 语文预习"></div>' +
     '<div class="field" style="width:110px"><label>科目</label><input id="tpSubj" value="' + esc(tplDraft.subject) + '" placeholder="语文"></div></div>' +
     '<div class="rowline"><div class="field flex1"><label>匹配关键词</label><input id="tpKey" value="' + esc(tplDraft.keyword) + '" placeholder="如 预习"></div>' +
-    '<div class="field" style="width:96px"><label>总积分</label><input id="tpPoints" type="number" min="1" value="' + (tplDraft.points || 5 * Math.max(1, (tplDraft.steps || []).filter(x => !String(x).startsWith('#')).length)) + '"></div></div>' +
+    '<div class="field" style="width:96px"><label>总积分</label><input id="tpPoints" type="number" min="1" value="' + tplPoints(tplDraft) + '"></div></div>' +
     '<div class="muted" id="tpPtsHint" style="font-size:12.5px;margin-bottom:10px"></div>' +
     '<div class="muted" style="font-size:12.5px;margin-bottom:10px">导入作业时，科目＋标题里出现这个关键词，就自动用下面的步骤。</div>' +
     '<div class="muted" style="font-size:12.5px;margin-bottom:10px">以 <b>#</b> 开头的一行是<b>分组标题</b>（如「#一读：读课文至少3遍」），标题只显示、不编号也不勾选。</div>' +
@@ -2829,7 +3124,7 @@ function openTaskEdit(id) {
   let h = '';
   h += '<div class="field"><label>套用模板</label><div class="tplpick" id="etTplPick">' +
     '<button type="button" class="tplopt' + (curTpl ? '' : ' on') + '" data-a="et-tpl" data-id=""><b>不套用</b><small>自己写步骤</small></button>' +
-    S.templates.map(t => '<button type="button" class="tplopt' + (curTpl === t.id ? ' on' : '') + '" data-a="et-tpl" data-id="' + t.id + '"><b>' + esc(t.name) + '</b><small>' + esc(t.subject) + ' · ' + (t.steps || []).filter(x => !String(x).startsWith('#')).length + ' 步 · ' + (t.points || 5 * (t.steps || []).filter(x => !String(x).startsWith('#')).length) + ' 分</small></button>').join('') +
+    S.templates.map(t => '<button type="button" class="tplopt' + (curTpl === t.id ? ' on' : '') + '" data-a="et-tpl" data-id="' + t.id + '"><b>' + esc(t.name) + '</b><small>' + esc(t.subject) + ' · ' + (t.steps || []).filter(x => !String(x).startsWith('#')).length + ' 步 · ' + tplPoints(t) + ' 分</small></button>').join('') +
     '</div></div>';
   h += '<div class="field"><label>任务类型</label><div class="daychips" id="etCycle" style="margin-bottom:8px">' +
     [['daily','每日'],['range','期限'],['weekly','每周']].map(x =>
