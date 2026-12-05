@@ -899,6 +899,12 @@ function addLedger(delta, reason, kind, ref, at, fid) {
   });
 }
 const isoOf = ts => new Date(+ts || Date.now()).toISOString();
+const mdOf = d => { const x = String(d || ''); return x.length >= 10 ? x.slice(5) : x; };
+/* 旧数据的 bagDone 可能只存了 true / 1，没有真正的时间戳，按当天中午补，
+   否则会算成 1970-01-01 */
+function dayIso(d) { return new Date(String(d) + 'T12:00:00+08:00').toISOString(); }
+function bagIso(d) { const v = +S.bagDone[d] || 0; return v > 1e11 ? isoOf(v) : dayIso(d); }
+function tsIso(ts, d) { return +ts > 1e11 ? isoOf(ts) : (d ? dayIso(d) : new Date().toISOString()); }
 
 /* ---------- 进度 ---------- */
 function weeklyLogs(t, dateStr) {
@@ -931,11 +937,17 @@ function recalcTaskPoints(t) {
   if (!t) return;
   const per = pointUnit(t);
   const pre = ptPrefix(t);
-  const want = [];
-  if (t.type === 'weekly' || t.mode === 'count') {
-    (t.logs || []).forEach(l => want.push({ ref: pre + 'd' + l.date, at: l.at || isoOf(l.ts) }));
+  const isCount = t.type === 'weekly' || t.mode === 'count';
+  const nAll = isCount ? Math.max(1, t.target || 1) : Math.max(1, (t.steps || []).filter(st => !st.head).length);
+  const totalPts = Math.max(0, Math.round(+t.points || 0));
+  /* 除不尽时把零头补到最后一项，全部完成正好等于总分 */
+  const rest = Math.max(0, totalPts - per * (nAll - 1));
+  let want = [];
+  if (isCount) {
+    (t.logs || []).forEach(l => want.push({ ref: pre + 'd' + l.date, at: l.at || (+l.ts > 1e11 ? isoOf(l.ts) : dayIso(l.date)) }));
+    want = want.slice(0, nAll);   /* 多做的次数不重复给分 */
   } else {
-    (t.steps || []).forEach(st => { if (!st.head && st.done) want.push({ ref: pre + 's' + st.id, at: st.doneAt || isoOf(st.dt) }); });
+    (t.steps || []).forEach(st => { if (!st.head && st.done) want.push({ ref: pre + 's' + st.id, at: st.doneAt || (+st.dt > 1e11 ? isoOf(st.dt) : (t.from ? dayIso(t.from) : isoOf(0))) }); });
   }
   const w = t.type === 'weekly' ? weekSpan(TODAY()) : null;
   for (let i = S.ledger.length - 1; i >= 0; i--) {
@@ -948,17 +960,13 @@ function recalcTaskPoints(t) {
     }
     S.ledger.splice(i, 1);
   }
-  /* 除不尽时把零头补到最后一项，全部完成正好等于总分 */
-  const nAll = t.type === 'weekly' || t.mode === 'count'
-    ? Math.max(1, t.target || 1)
-    : Math.max(1, (t.steps || []).filter(st => !st.head).length);
-  const totalPts = Math.max(0, Math.round(+t.points || 0));
-  const rest = Math.max(0, totalPts - per * (nAll - 1));
   want.forEach((x, i) => {
     const val = i === nAll - 1 ? rest : per;
     const e = S.ledger.find(y => y.kind === 'task' && y.ref === x.ref);
     if (e) { e.delta = val; return; }
-    S.ledger.unshift({ id: 'ld:' + x.ref, at: x.at || isoOf(0), delta: val, reason: '完成《' + t.title + '》一项', kind: 'task', ref: x.ref });
+    const nm = (t.subject ? t.subject + '·' : '') + t.title;
+    const day = isCount ? String(x.ref).slice(pre.length + 1) : (t.from || '');
+    S.ledger.unshift({ id: 'ld:' + x.ref, at: x.at || isoOf(0), day: day, delta: val, reason: '完成「' + nm + '」' + (nAll > 1 ? '第 ' + (i + 1) + ' 项' : ''), kind: 'task', ref: x.ref });
   });
   dedupeLedger();
   t.awarded = isDone(t);
@@ -1001,7 +1009,7 @@ function resettleLedger() {
     });
   });
   Object.keys(S.bagDone || {}).forEach(d => {
-    if (+S.bagDone[d] > 0 && !S.ledger.some(x => x.kind === 'bag' && x.ref === d)) addLedger(5, '按课表收拾书包', 'bag', d, isoOf(S.bagDone[d]), 'ld:bag:' + d);
+    { addLedger(5, '收拾书包', 'bag', d, bagIso(d), 'ld:bag:' + d); S.ledger[0].day = d; }
   });
   dedupeLedger();
   S.ledger.sort((a, b) => {
@@ -1082,7 +1090,7 @@ function ckSync(c, dateStr, quiet) {
       if (on && !has) {
         const box = S.checkinStepLogs[k] || {};
         const ts = (box[st.id] && box[st.id].ts) || 0;
-        addLedger(val, '打卡《' + c.title + '》第 ' + (i + 1) + ' 项', 'checkin', ref, isoOf(ts), 'ld:' + ref);
+        { addLedger(val, '打卡「' + (c.subject ? c.subject + '·' : '') + c.title + '」第 ' + (i + 1) + ' 项', 'checkin', ref, tsIso(ts, dateStr), 'ld:' + ref); S.ledger[0].day = dateStr; }
         added += val;
       }
       if (!on && has) S.ledger = S.ledger.filter(x => !(x.kind === 'checkin' && x.ref === ref));
@@ -1092,7 +1100,7 @@ function ckSync(c, dateStr, quiet) {
     const has = S.ledger.some(x => x.kind === 'checkin' && x.ref === pre);
     if (on && !has) {
       const rec = S.checkinLogs[k] || {};
-      addLedger(ckTotalPoints(c), '打卡《' + c.title + '》', 'checkin', pre, rec.at || isoOf(rec.ts), 'ld:' + pre);
+      { addLedger(ckTotalPoints(c), '打卡「' + (c.subject ? c.subject + '·' : '') + c.title + '」', 'checkin', pre, rec.at || tsIso(rec.ts, dateStr), 'ld:' + pre); S.ledger[0].day = dateStr; }
       added += ckTotalPoints(c);
     }
     if (!on && has) S.ledger = S.ledger.filter(x => !(x.kind === 'checkin' && x.ref === pre));
@@ -1241,7 +1249,8 @@ function mergeProgFlat(a, b) {
   const keys = Object.keys(a || {}).concat(Object.keys(b || {}));
   keys.forEach(k => {
     const A = pv(a && a[k]), B = pv(b && b[k]);
-    out[k] = A.ts >= B.ts ? A : B;
+    if (A.ts === B.ts) out[k] = (A.done || B.done) ? { v: true, done: true, ts: A.ts, at: A.at || B.at || null } : A;
+    else out[k] = A.ts > B.ts ? A : B;
   });
   return out;
 }
@@ -1253,7 +1262,8 @@ function mergeProgNested(a, b) {
     const box = {};
     Object.keys(A).concat(Object.keys(B)).forEach(sid => {
       const X = pv(A[sid]), Y = pv(B[sid]);
-      box[sid] = X.ts >= Y.ts ? X : Y;
+      if (X.ts === Y.ts) box[sid] = (X.done || Y.done) ? { v: true, done: true, ts: X.ts } : X;
+      else box[sid] = X.ts > Y.ts ? X : Y;
     });
     out[g] = box;
   });
@@ -1289,9 +1299,12 @@ function mergeTaskRec(a, b) {
   m.steps = (newer.steps || []).map(x => {
     const o = old[x.id];
     if (!o) return x;
-    return (+o.dt || 0) > (+x.dt || 0)
-      ? Object.assign({}, x, { done: !!o.done, doneAt: o.doneAt || null, dt: +o.dt || 0 })
-      : x;
+    const tx = +x.dt || 0, to = +o.dt || 0;
+    if (to > tx) return Object.assign({}, x, { done: !!o.done, doneAt: o.doneAt || null, dt: to });
+    if (tx > to) return x;
+    /* 时间戳一样（老数据没有 dt）时不能凭传参顺序决定，完成的优先 */
+    const dn = !!x.done || !!o.done;
+    return dn === !!x.done ? x : Object.assign({}, x, { done: dn, doneAt: x.doneAt || o.doneAt || null, dt: 0 });
   });
   (older.steps || []).forEach(x => { if (x && x.id && !mine[x.id]) m.steps.push(x); });
   const logs = {};
@@ -1915,8 +1928,9 @@ function ledgerHtml(limit) {
   return list.map(e => {
     const plus = e.delta > 0;
     const d = new Date(e.at);
+    const lab = e.day ? (e.day.slice(5, 7) + '/' + e.day.slice(8, 10)) : ((d.getMonth() + 1) + '/' + d.getDate());
     return '<div class="ld"><span class="rs">' + esc(e.reason) + '</span>' +
-      '<span class="dt">' + (d.getMonth() + 1) + '/' + d.getDate() + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + '</span>' +
+      '<span class="dt">' + lab + '</span>' +
       '<span class="dl ' + (plus ? 'plus' : 'minus') + '">' + (plus ? '+' : '') + e.delta + '</span></div>';
   }).join('');
 }
@@ -2656,7 +2670,7 @@ document.addEventListener('click', e => {
       const d = el.dataset.day;
       if (S.bagDone[d]) break;
       S.bagDone[d] = Date.now();
-      addLedger(5, '按课表收拾书包', 'bag', d, isoOf(S.bagDone[d]), 'ld:bag:' + d);
+      { addLedger(5, '收拾书包', 'bag', d, bagIso(d), 'ld:bag:' + d); S.ledger[0].day = d; }
       save(); render(true); toast('书包收拾完成 +5');
       break;
     }
