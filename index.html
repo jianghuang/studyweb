@@ -905,6 +905,13 @@ const mdOf = d => { const x = String(d || ''); return x.length >= 10 ? x.slice(5
 function dayIso(d) { return new Date(String(d) + 'T12:00:00+08:00').toISOString(); }
 function bagIso(d) { const v = +S.bagDone[d] || 0; return v > 1e11 ? isoOf(v) : dayIso(d); }
 function tsIso(ts, d) { return +ts > 1e11 ? isoOf(ts) : (d ? dayIso(d) : new Date().toISOString()); }
+/* 时间戳 → 本地(东八区)日期 YYYY-MM-DD；老数据的 0 / true 一律当没有 */
+function dayOf(v) {
+  if (v === null || v === undefined || v === '') return '';
+  const t = typeof v === 'number' ? v : (/^\d+$/.test(String(v)) ? +v : Date.parse(v));
+  if (!t || isNaN(t) || t < 1e11) return '';
+  return new Date(t + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
 
 /* ---------- 进度 ---------- */
 function weeklyLogs(t, dateStr) {
@@ -944,10 +951,10 @@ function recalcTaskPoints(t) {
   const rest = Math.max(0, totalPts - per * (nAll - 1));
   let want = [];
   if (isCount) {
-    (t.logs || []).forEach(l => want.push({ ref: pre + 'd' + l.date, at: l.at || (+l.ts > 1e11 ? isoOf(l.ts) : dayIso(l.date)) }));
+    (t.logs || []).forEach(l => want.push({ ref: pre + 'd' + l.date, day: l.date, at: l.at || (+l.ts > 1e11 ? isoOf(l.ts) : dayIso(l.date)) }));
     want = want.slice(0, nAll);   /* 多做的次数不重复给分 */
   } else {
-    (t.steps || []).forEach(st => { if (!st.head && st.done) want.push({ ref: pre + 's' + st.id, at: st.doneAt || (+st.dt > 1e11 ? isoOf(st.dt) : (t.from ? dayIso(t.from) : isoOf(0))) }); });
+    (t.steps || []).forEach(st => { if (!st.head && st.done) want.push({ ref: pre + 's' + st.id, day: dayOf(st.doneAt) || dayOf(st.dt) || t.from || '', at: st.doneAt || (+st.dt > 1e11 ? isoOf(st.dt) : (t.from ? dayIso(t.from) : isoOf(0))) }); });
   }
   const w = t.type === 'weekly' ? weekSpan(TODAY()) : null;
   for (let i = S.ledger.length - 1; i >= 0; i--) {
@@ -965,7 +972,7 @@ function recalcTaskPoints(t) {
     const e = S.ledger.find(y => y.kind === 'task' && y.ref === x.ref);
     if (e) { e.delta = val; return; }
     const nm = (t.subject ? t.subject + '·' : '') + t.title;
-    const day = isCount ? String(x.ref).slice(pre.length + 1) : (t.from || '');
+    const day = x.day || (isCount ? String(x.ref).slice(pre.length + 1) : (t.from || ''));
     S.ledger.unshift({ id: 'ld:' + x.ref, at: x.at || isoOf(0), day: day, delta: val, reason: '完成「' + nm + '」' + (nAll > 1 ? '第 ' + (i + 1) + ' 项' : ''), kind: 'task', ref: x.ref });
   });
   dedupeLedger();
@@ -1012,7 +1019,10 @@ function resettleLedger() {
     { addLedger(5, '收拾书包', 'bag', d, bagIso(d), 'ld:bag:' + d); S.ledger[0].day = d; }
   });
   dedupeLedger();
+  const dayKey = e => e.day || (e.at ? String(e.at).slice(0, 10) : '');
   S.ledger.sort((a, b) => {
+    const ka = dayKey(a), kb = dayKey(b);
+    if (ka !== kb) return ka < kb ? 1 : -1;          /* 先按「属于哪一天」倒序，和明细显示一致 */
     if (a.at !== b.at) return a.at < b.at ? 1 : -1;
     if (a.kind !== b.kind) return a.kind < b.kind ? -1 : 1;
     return (a.ref || '') < (b.ref || '') ? -1 : (a.ref || '') > (b.ref || '') ? 1 : 0;
@@ -1656,7 +1666,8 @@ function subjectBookCard(sub, g, date) {
       '<div class="grp-h">' + zh(t.title) + '</div>' +
       '<div class="steps">' + stepRows(t, true) + '</div>' +
       (t.note ? '<div class="task-note">' + zh(t.note) + '</div>' : '') +
-      '<div class="grp-note">' + (isDone(t) ? '已完成' : (isExpired(t) ? '已逾期，未完成' : '未完成 ' + pr.done + '/' + pr.total)) + '</div>' +
+      '<div class="grp-note">' + (isDone(t) ? '已完成' : (isExpired(t) ? '已逾期，未完成' : '未完成 ' + pr.done + '/' + pr.total)) +
+        (t.from && t.to && t.from !== t.to ? ' · 期限 ' + mdOf(t.from) + '–' + mdOf(t.to) : '') + '</div>' +
       '</div>';
   });
   g.counts.forEach(function (c) {
@@ -1725,7 +1736,18 @@ function viewTasks() {
         ensure(t.to).counts.push({ t: t, n: 0 });
       }
     } else {
-      ensure(t.to).tasks.push(t);
+      /* 步骤型：按「实际完成/最近有进展的那天」归档，期限任务不再一律堆在截止日 */
+      const sts = (t.steps || []).filter(s => !s.head);
+      const doneDays = sts.filter(s => s.done)
+        .map(s => dayOf(s.doneAt) || dayOf(s.dt) || t.from || '')
+        .filter(Boolean).sort();
+      const last = doneDays.length ? doneDays[doneDays.length - 1] : '';
+      const f0 = t.from || t.to || T, t0 = t.to || t.from || T;
+      let d;
+      if (isDone(t)) d = (last && last <= t0) ? last : t0;
+      else if (last) d = last > t0 ? t0 : last;
+      else d = (T < f0 ? f0 : (T > t0 ? t0 : T));
+      ensure(d).tasks.push(t);
     }
   });
   for (let i = 0; i < 14; i++) {
